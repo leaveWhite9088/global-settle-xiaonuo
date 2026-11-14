@@ -1,0 +1,79 @@
+{
+  "model": "gemini-4-carbon",
+  "model_inputs": [
+    "gemini-4-carbon"
+  ],
+  "finalized_at": "2026-11-14T18:19:47+08:00",
+  "blind_pack_ids": [
+    "89d150c8df43"
+  ],
+  "review_log": "E:\\easyz工作室\\评测产品\\global-settle-xiaonuo\\leaderboard\\reviews.jsonl",
+  "d_source": "review_log",
+  "d_aggregate": "mean",
+  "summary": {
+    "runs_total": 1,
+    "runs_scored": 1,
+    "judge_reviews": 1
+  },
+  "runs": [
+    {
+      "run": "gemini-4-carbon",
+      "pack_id": "89d150c8df43",
+      "case_id": "case-01",
+      "judge_count": 1,
+      "code_commit": "2500b5cf3557",
+      "integrity_ok": true,
+      "not_implemented": false,
+      "workloadSec": 10.684,
+      "endToEndMin": 38.6,
+      "total_tokens": null,
+      "A": 30.0,
+      "B": 8.63,
+      "C": 25.0,
+      "D": 27.8,
+      "total": 91.43,
+      "A1": 10.0,
+      "A2": 8.0,
+      "A3": 7.0,
+      "A4": 5.0,
+      "B1": 4.22,
+      "B2": 4.41,
+      "C1": 9.0,
+      "C2": 8.0,
+      "C3": 8.0,
+      "D1": 10.2,
+      "D2": 9.2,
+      "D3": 8.4
+    }
+  ],
+  "mean": {
+    "A": 30.0,
+    "B": 8.63,
+    "C": 25.0,
+    "D": 27.8,
+    "total": 91.43,
+    "B1": 4.22,
+    "B2": 4.41,
+    "C1": 9.0,
+    "C2": 8.0,
+    "C3": 8.0,
+    "D1": 10.2,
+    "D2": 9.2,
+    "D3": 8.4
+  },
+  "range_half": {
+    "A": 0.0,
+    "B": 0.0,
+    "C": 0.0,
+    "D": 0.0,
+    "total": 0.0,
+    "B1": 0.0,
+    "B2": 0.0,
+    "C1": 0.0,
+    "C2": 0.0,
+    "C3": 0.0,
+    "D1": 0.0,
+    "D2": 0.0,
+    "D3": 0.0
+  }
+}

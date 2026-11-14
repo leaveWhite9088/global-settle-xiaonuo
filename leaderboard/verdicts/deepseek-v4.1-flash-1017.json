@@ -1,0 +1,79 @@
+{
+  "model": "deepseek-v4.1-flash-1017",
+  "model_inputs": [
+    "deepseek-v4.1-flash-1017"
+  ],
+  "finalized_at": "2026-11-14T18:19:35+08:00",
+  "blind_pack_ids": [
+    "253a442a7ce2"
+  ],
+  "review_log": "E:\\easyz工作室\\评测产品\\global-settle-xiaonuo\\leaderboard\\reviews.jsonl",
+  "d_source": "review_log",
+  "d_aggregate": "mean",
+  "summary": {
+    "runs_total": 1,
+    "runs_scored": 1,
+    "judge_reviews": 1
+  },
+  "runs": [
+    {
+      "run": "deepseek-v4.1-flash-1017",
+      "pack_id": "253a442a7ce2",
+      "case_id": "case-01",
+      "judge_count": 1,
+      "code_commit": "6e4cd216465e",
+      "integrity_ok": true,
+      "not_implemented": false,
+      "workloadSec": 9.006,
+      "endToEndMin": 11.2,
+      "total_tokens": null,
+      "A": 26.61,
+      "B": 14.4,
+      "C": 23.5,
+      "D": 22.0,
+      "total": 86.51,
+      "A1": 7.5,
+      "A2": 7.11,
+      "A3": 7.0,
+      "A4": 5.0,
+      "B1": 4.4,
+      "B2": 10.0,
+      "C1": 9.0,
+      "C2": 6.5,
+      "C3": 8.0,
+      "D1": 7.8,
+      "D2": 7.2,
+      "D3": 7.0
+    }
+  ],
+  "mean": {
+    "A": 26.61,
+    "B": 14.4,
+    "C": 23.5,
+    "D": 22.0,
+    "total": 86.51,
+    "B1": 4.4,
+    "B2": 10.0,
+    "C1": 9.0,
+    "C2": 6.5,
+    "C3": 8.0,
+    "D1": 7.8,
+    "D2": 7.2,
+    "D3": 7.0
+  },
+  "range_half": {
+    "A": 0.0,
+    "B": 0.0,
+    "C": 0.0,
+    "D": 0.0,
+    "total": 0.0,
+    "B1": 0.0,
+    "B2": 0.0,
+    "C1": 0.0,
+    "C2": 0.0,
+    "C3": 0.0,
+    "D1": 0.0,
+    "D2": 0.0,
+    "D3": 0.0
+  }
+}

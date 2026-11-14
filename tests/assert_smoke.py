@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""双基线端到端冒烟产物断言脚本（供 tests/smoke.ps1 调用）。"""
+from __future__ import annotations
+
+from pathlib import Path
+import json
+import sys
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
+
+def main() -> int:
+    if len(sys.argv) < 2:
+        print("用法: python tests/assert_smoke.py <tmp_dir>")
+        return 1
+    tmp = Path(sys.argv[1]).resolve()
+
+    stub_sc = json.loads((tmp / "runs" / "EmptyStub" / "评分.json").read_text(encoding="utf-8"))
+    assert stub_sc["not_implemented"] is True, f"EmptyStub not_implemented 应为 True: {stub_sc}"
+    assert stub_sc["total_objective_70"] == 0.0, f"EmptyStub 客观分应为 0.0: {stub_sc}"
+
+    ref_sc = json.loads((tmp / "runs" / "RefModel-s1" / "评分.json").read_text(encoding="utf-8"))
+    ref_res = json.loads((tmp / "runs" / "RefModel-s1" / "result.json").read_text(encoding="utf-8"))
+    rep = ref_res["report"]
+    all_checks = (
+        rep["wave1"]["a1_checks"]
+        + rep["wave1"]["a2_checks"]
+        + rep["wave1"]["a3_checks"]
+        + rep["wave1"]["a4_checks"]
+        + rep["wave2"]["c1_checks"]
+        + rep["wave2"]["c2_checks"]
+        + rep["wave3"]["c3_checks"]
+    )
+    failed = [c for c in all_checks if not c["passed"]]
+    if failed:
+        print("参考实现存在未通过断言：", json.dumps(failed, ensure_ascii=False, indent=2))
+        return 1
+
+    assert ref_sc["A_outcome"] == 30.0, f"期望 A=30.0, 实际 {ref_sc}"
+    assert ref_sc["C_quality"] == 25.0, f"期望 C=25.0, 实际 {ref_sc}"
+    assert ref_sc["B_detail"]["B2_time10"] == 10.0, f"10分钟开发耗时期望 B2=10.0, 实际 {ref_sc}"
+    assert ref_sc["B_detail"]["B1_runtime5"] >= 4.0, f"参考实现 B1 偏低: {ref_sc}"
+    assert ref_sc["A_detail"]["invariant1_violations"] == 0
+    assert ref_sc["A_detail"]["invariant2_violations"] == 0
+    assert ref_sc["C_detail"]["overdraw_violations"] == 0
+    assert ref_sc["C_detail"]["dirty_rollback_violations"] == 0
+
+    verdict_ref = json.loads((tmp / "verdicts" / "refmodel.json").read_text(encoding="utf-8"))
+    verdict_stub = json.loads((tmp / "verdicts" / "emptystub.json").read_text(encoding="utf-8"))
+    assert verdict_ref["mean"]["D"] == 27.75, f"期望 D 均值 27.75, 实际 {verdict_ref}"
+    assert verdict_stub["mean"]["total"] == 1.5, f"期望 EmptyStub 总分 1.50, 实际 {verdict_stub}"
+
+    board_md = (tmp / "scores.md").read_text(encoding="utf-8")
+    assert "| 1 | refmodel |" in board_md, "大榜排名第一应为 refmodel"
+    assert "| 2 | emptystub |" in board_md, "大榜排名第二应为 emptystub"
+
+    ref_total = verdict_ref["mean"]["total"]
+    stub_total = verdict_stub["mean"]["total"]
+    print(
+        f"双基线严格断言全部通过！RefModel 总分={ref_total:.2f}/100"
+        f"（三波共 {len(all_checks)} 项断言 100% 全绿），EmptyStub 总分={stub_total:.2f}/100"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

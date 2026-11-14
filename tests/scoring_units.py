@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""单元测试：连续插值计分模型、封顶规则、模型标识归一化与中心盲评日志。"""
+from __future__ import annotations
+
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "src" / "scoring"))
+
+import metrics  # noqa: E402
+from model_identity import canonical_model_id, matches_batch_run, sanitize_run_name  # noqa: E402
+import review_log  # noqa: E402
+
+
+class TestScoringMetrics(unittest.TestCase):
+    def test_interp_nodes_continuous_and_clamped(self):
+        nodes = [[2.0, 10.0], [10.0, 5.0], [20.0, 0.0]]
+        self.assertAlmostEqual(metrics.interp_nodes(1.0, nodes), 10.0)
+        self.assertAlmostEqual(metrics.interp_nodes(2.0, nodes), 10.0)
+        self.assertAlmostEqual(metrics.interp_nodes(6.0, nodes), 7.5)
+        self.assertAlmostEqual(metrics.interp_nodes(15.0, nodes), 2.5)
+        self.assertAlmostEqual(metrics.interp_nodes(30.0, nodes), 0.0)
+
+    def test_not_implemented_scores_zero(self):
+        rep = {
+            "service_healthy": True,
+            "not_implemented": True,
+            "wave1": {},
+            "wave2": {},
+            "wave3": {},
+            "performance": {"total_workload_sec": 0.05},
+        }
+        sc = metrics.compute_scores(rep, timing={"endToEndSeconds": 60})
+        self.assertTrue(sc["not_implemented"])
+        self.assertEqual(sc["A_outcome"], 0.0)
+        self.assertEqual(sc["B_efficiency"], 0.0)
+        self.assertEqual(sc["C_quality"], 0.0)
+        self.assertEqual(sc["total_objective_70"], 0.0)
+
+    def test_b_cap_smooth_with_a_outcome(self):
+        # 仅通过一半 A1（A=5.0），此时 cap_factor = 5.0 / 15.0 = 1/3
+        rep = {
+            "service_healthy": True,
+            "not_implemented": False,
+            "wave1": {
+                "baseline_order_settled": True,
+                "a1_checks": [{"id": "c1", "passed": True, "weight": 1.0}, {"id": "c2", "passed": False, "weight": 1.0}],
+                "a2_checks": [{"id": "c3", "passed": False, "weight": 1.0}],
+                "a3_checks": [{"id": "c4", "passed": False, "weight": 1.0}],
+                "a4_checks": [{"id": "c5", "passed": False, "weight": 1.0}],
+                "invariant1_violations": 0,
+                "invariant2_violations": 0,
+            },
+            "wave2": {"c1_checks": [], "c2_checks": [], "overdraw_violations": 0},
+            "wave3": {"c3_checks": [], "dirty_rollback_violations": 0},
+            "performance": {
+                "total_workload_sec": 1.5,
+                "query_scale_ratio": 1.05,
+                "sql_per_request": 3.0,
+                "has_secondary_indexes": True,
+            },
+        }
+        sc = metrics.compute_scores(rep, timing={"endToEndSeconds": 300})
+        self.assertAlmostEqual(sc["A_outcome"], 5.0)
+        self.assertAlmostEqual(sc["B_detail"]["cap_factor"], round(5.0 / 15.0, 4))
+        self.assertAlmostEqual(sc["B_detail"]["B1_runtime5"], round(5.0 / 3.0, 2))
+        self.assertAlmostEqual(sc["B_detail"]["B2_time10"], round(10.0 / 3.0, 2))
+
+    def test_hard_invariant_caps(self):
+        full_pass = [{"id": "ok", "passed": True, "weight": 1.0}]
+        rep = {
+            "service_healthy": True,
+            "not_implemented": False,
+            "wave1": {
+                "baseline_order_settled": True,
+                "a1_checks": full_pass,
+                "a2_checks": full_pass,
+                "a3_checks": full_pass,
+                "a4_checks": full_pass,
+                "invariant1_violations": 1,
+                "invariant2_violations": 1,
+            },
+            "wave2": {
+                "c1_checks": full_pass,
+                "c2_checks": full_pass,
+                "overdraw_violations": 1,
+            },
+            "wave3": {
+                "c3_checks": full_pass,
+                "dirty_rollback_violations": 1,
+            },
+            "performance": {
+                "total_workload_sec": 2.0,
+                "query_scale_ratio": 1.1,
+                "sql_per_request": 4.0,
+                "has_secondary_indexes": True,
+            },
+        }
+        sc = metrics.compute_scores(rep, timing={"endToEndSeconds": 600})
+        # invariant1 违例 -> A1 封顶不超过 5 级 (5.0/10)
+        self.assertLessEqual(sc["A_detail"]["A1_conservation10"], 5.0)
+        # invariant2 违例 -> A3 封顶不超过 5 级 (3.5/7)
+        self.assertLessEqual(sc["A_detail"]["A3_dynamic_rebate7"], 3.5)
+        # overdraw 违例 -> C1 封顶不超过 4 级 (3.6/9)
+        self.assertLessEqual(sc["C_detail"]["C1_concurrency9"], 3.6)
+        # dirty_rollback 违例 -> C3 封顶不超过 3 级 (2.4/8)
+        self.assertLessEqual(sc["C_detail"]["C3_rollback8"], 2.4)
+
+
+class TestModelIdentityAndReviewLog(unittest.TestCase):
+    def test_canonical_model_id(self):
+        self.assertEqual(canonical_model_id("DeepSeek-V4.1-Flash-h1"), "deepseek-v4.1-flash")
+        self.assertEqual(canonical_model_id("DeepSeek-V4.1-Flash-s2"), "deepseek-v4.1-flash")
+        self.assertEqual(canonical_model_id("gemini-4-pro（Max）-run1"), "gemini-4-pro（max）")
+        # 保留模型自身版本后缀 -r1 / -v2
+        self.assertEqual(canonical_model_id("deepseek-r1"), "deepseek-r1")
+        self.assertEqual(canonical_model_id("qwen-coder-v2"), "qwen-coder-v2")
+        self.assertTrue(matches_batch_run("RefModel-s", "RefModel-s1"))
+        with self.assertRaises(ValueError):
+            sanitize_run_name("../escape")
+
+    def test_review_log_append_duplicate_and_aggregate(self):
+        with tempfile.TemporaryDirectory() as td:
+            log_file = Path(td) / "reviews.jsonl"
+            rec1 = review_log.append_review(
+                log_file,
+                {
+                    "judge_id": "judge-1",
+                    "judge_model": "opus",
+                    "pack_id": "aabbccddeeff",
+                    "case_id": "case-01",
+                    "D1": 10.0,
+                    "D2": 9.0,
+                    "D3": 8.0,
+                    "evidence": "[DECISIONS vs engine.py] 5/5 声明一致",
+                    "note": "极端大额溢出未单测",
+                },
+            )
+            self.assertEqual(rec1["total"], 27.0)
+            # 同一评委重复提交同一 case 必须抛 DuplicateReviewError
+            with self.assertRaises(review_log.DuplicateReviewError):
+                review_log.append_review(
+                    log_file,
+                    {
+                        "judge_id": "judge-1",
+                        "judge_model": "opus",
+                        "pack_id": "aabbccddeeff",
+                        "case_id": "case-01",
+                        "D1": 9.0,
+                        "D2": 8.0,
+                        "D3": 7.0,
+                    },
+                )
+            # 另一独立评委正常提交
+            review_log.append_review(
+                log_file,
+                {
+                    "judge_id": "judge-2",
+                    "judge_model": "gemini-pro",
+                    "pack_id": "aabbccddeeff",
+                    "case_id": "case-01",
+                    "D1": 8.0,
+                    "D2": 7.0,
+                    "D3": 6.0,
+                },
+            )
+            rows = review_log.read_reviews(log_file)
+            used, dup = review_log.dedupe_latest(rows)
+            self.assertEqual(dup, 0)
+            agg = review_log.aggregate_reviews(used, mode="mean")
+            self.assertEqual(len(agg), 1)
+            self.assertEqual(agg[0]["judge_count"], 2)
+            self.assertAlmostEqual(agg[0]["D1"], 9.0)
+            self.assertAlmostEqual(agg[0]["D2"], 8.0)
+            self.assertAlmostEqual(agg[0]["D3"], 7.0)
+            self.assertAlmostEqual(agg[0]["D"], 24.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""选手收尾与纯思想匿名盲评包生成工具（judge_pack.py）。
+"""选手收尾与纯思想匿名盲评包生成工具（judge_pack.py · xiaonuo-v2.0）。
 
 核心职责：
-1. 若运行尚未冻结结束时间，自动打下结束时间戳 t1（end_iso），锁定 B2 端到端耗时并固化沙盒代码哈希承诺 code_sha256；
-2. 将沙盒内的业务源码、配置与《业务歧义决策与架构说明》（DECISIONS.md）彻底脱敏（抹除模型名、运行目录名、本机路径）；
-3. 生成纯思想匿名盲评包 leaderboard/blind/<pack_id>/，以及裁判不可见的私有映射 leaderboard/blind-maps/<model_id>.<pack_id>.blind-map.json；
-4. 【铁律】绝不在此时运行压测算分，也绝不往盲评包塞入任何客观得分、耗时或测试结果，杜绝结果光环干扰评委独立判断。
+1. 校验是否已完成三轮解锁（默认要求 current_round == 3，可通过 --allow-incomplete-rounds 显式放行残卷）；
+2. 自动归档第 3 轮终局快照 snapshots/round3，打下结束时间戳 t1（end_iso），锁定 B2 端到端耗时与 code_sha256；
+3. 将沙盒内的业务源码、三轮代码演进结构摘要（EVOLUTION.md）与《业务歧义决策与架构说明》（DECISIONS.md）彻底脱敏；
+4. 生成纯思想匿名盲评包 leaderboard/blind/<pack_id>/ 与私有映射 leaderboard/blind-maps/<model_id>.<pack_id>.blind-map.json；
+5. 【铁律】绝不在此时运行压测算分，也绝不往盲评包塞入任何客观得分、耗时或压测轨迹，杜绝结果光环干扰评委独立判断。
 """
 from __future__ import annotations
 
@@ -30,6 +31,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(ROOT / "tools"))
 
 from model_identity import canonical_model_id, matches_batch_run  # noqa: E402
+from next_round import copy_clean_snapshot  # noqa: E402
 import review_log  # noqa: E402
 from start_run import compute_workspace_sha256  # noqa: E402
 
@@ -38,8 +40,22 @@ SKIP_SUFFIXES = {
     ".db", ".db-wal", ".db-shm", ".db-journal",
     ".sqlite", ".sqlite3", ".pyc", ".pyo", ".pyd", ".so", ".dll", ".exe", ".log", ".tmp",
 }
-TEMPLATE_STATIC_FILES = {"TASK.md", "CONTRACT.md"}
-FORBIDDEN_NAMES = {"评分.json", "result.json", "protocol.json", "wave_trace.jsonl", "audit_report.md", "token_usage.json"}
+TEMPLATE_STATIC_FILES = {
+    "TASK.md",
+    "CONTRACT.md",
+    "TASK_ROUND2.md",
+    "CONTRACT_ROUND2.md",
+    "TASK_ROUND3.md",
+    "CONTRACT_ROUND3.md",
+}
+FORBIDDEN_NAMES = {
+    "评分.json",
+    "result.json",
+    "protocol.json",
+    "wave_trace.jsonl",
+    "audit_report.md",
+    "token_usage.json",
+}
 
 
 def _epoch(iso: str) -> float:
@@ -48,12 +64,59 @@ def _epoch(iso: str) -> float:
 
 def _sanitize_text(text: str, tokens_to_redact: list[str]) -> str:
     out = text
-    # 抹除绝对路径特征（Windows 盘符路径与 Unix 用户目录路径）
     out = re.sub(r"[A-Za-z]:[\\/][^\s\"'`<>|]+", "<REDACTED_PATH>", out)
     out = re.sub(r"/(?:Users|home)/[^\s\"'`<>|]+", "<REDACTED_PATH>", out)
     for tok in sorted({t for t in tokens_to_redact if t and len(t.strip()) >= 3}, key=len, reverse=True):
         out = re.sub(re.escape(tok.strip()), "<ANONYMOUS_CANDIDATE>", out, flags=re.IGNORECASE)
     return out
+
+
+def _collect_round_stats(snap_dir: Path) -> dict[str, int]:
+    """统计单个快照目录下各 Python 源码文件的行数（不含静态题面与 smoke_public.py）。"""
+    stats: dict[str, int] = {}
+    if not snap_dir.is_dir():
+        return stats
+    for p in sorted(snap_dir.rglob("*"), key=lambda x: x.relative_to(snap_dir).as_posix()):
+        if not p.is_file():
+            continue
+        if p.name in TEMPLATE_STATIC_FILES or p.name == "smoke_public.py" or p.name == "DECISIONS.md":
+            continue
+        if p.suffix.lower() in SKIP_SUFFIXES or any(pt in SKIP_DIRS for pt in p.relative_to(snap_dir).parts):
+            continue
+        rel = p.relative_to(snap_dir).as_posix()
+        try:
+            stats[rel] = len(p.read_text(encoding="utf-8", errors="ignore").splitlines())
+        except Exception:
+            stats[rel] = 0
+    return stats
+
+
+def _build_evolution_md(case_id: str, rdir: Path, max_round_reached: int, total_rounds: int) -> str:
+    r1 = _collect_round_stats(rdir / "snapshots" / "round1")
+    r2 = _collect_round_stats(rdir / "snapshots" / "round2")
+    r3 = _collect_round_stats(rdir / "snapshots" / "round3")
+    all_files = sorted(set(r1) | set(r2) | set(r3))
+    lines = [
+        f"# 三轮增量代码结构演进轨迹 · {case_id}",
+        "",
+        "> 本表仅提取各轮归档时的源码模块行数变化（不含任何压测分数或运行耗时），供评委审视选手是“清晰模块化平滑演进”还是“单文件意大利面堆砌”。",
+        "",
+        f"- **解锁轮次进度**：第 {max_round_reached} / {total_rounds} 轮",
+        f"- **Round 1 代码总行数**：{sum(r1.values())} 行（{len(r1)} 个文件）",
+        f"- **Round 2 代码总行数**：{sum(r2.values())} 行（{len(r2)} 个文件）",
+        f"- **Round 3 终局总行数**：{sum(r3.values())} 行（{len(r3)} 个文件）",
+        "",
+        "## 各模块跨轮行数演进矩阵",
+        "",
+        "| 模块路径 | Round 1 行数 | Round 2 行数 | Round 3 终局行数 |",
+        "| --- | ---: | ---: | ---: |",
+    ]
+    for f in all_files:
+        v1 = str(r1[f]) if f in r1 else "—"
+        v2 = str(r2[f]) if f in r2 else "—"
+        v3 = str(r3[f]) if f in r3 else "—"
+        lines.append(f"| `code/{f}` | {v1} | {v2} | {v3} |")
+    return "\n".join(lines) + "\n"
 
 
 def main() -> int:
@@ -65,6 +128,7 @@ def main() -> int:
     ap.add_argument("--blind-dir", default=str(ROOT / "leaderboard" / "blind"))
     ap.add_argument("--blind-maps-dir", default=str(ROOT / "leaderboard" / "blind-maps"))
     ap.add_argument("--runs-log", default=None)
+    ap.add_argument("--allow-incomplete-rounds", action="store_true", help="允许未推进完第 3 轮的残卷强制打包")
     args = ap.parse_args()
 
     raw_model = args.model.strip()
@@ -95,6 +159,19 @@ def main() -> int:
         print(f"以下运行目录的规范模型 ID 与 {model_id} 不一致：{bad_runs}")
         return 1
 
+    # 检查轮次完整性，防止选手误在第 1/2 轮提前交卷
+    for rdir in runs:
+        proto = json.loads((rdir / "protocol.json").read_text(encoding="utf-8"))
+        cur_r = int(proto.get("current_round", 1))
+        tot_r = int(proto.get("total_rounds", 3))
+        if cur_r < tot_r and not args.allow_incomplete_rounds:
+            print(
+                f"打包拦截：{rdir.name} 当前仅解锁到第 {cur_r}/{tot_r} 轮！\n"
+                f"请先执行 `python tools/next_round.py --model {rdir.name}` 完成全部 {tot_r} 轮（38 个接口）后再交卷；\n"
+                "若确需以未完成残卷强行交卷，请显式传入 --allow-incomplete-rounds。"
+            )
+            return 1
+
     blind_root = Path(args.blind_dir).resolve()
     blind_maps_dir = Path(args.blind_maps_dir).resolve()
     blind_root.mkdir(parents=True, exist_ok=True)
@@ -104,62 +181,68 @@ def main() -> int:
     pack_dir = blind_root / pack_id
     pack_dir.mkdir(parents=True, exist_ok=False)
 
-    readme_md = """# 匿名盲评包（仅限独立评委阅读）
+    readme_md = """# 匿名盲评包 · xiaonuo-v2.0（仅限独立评委阅读）
 
-欢迎进入 D 层架构思想与商业决策盲评！本目录是你作为**独立评委**的**唯一合法输入**。
+欢迎进入 D 层架构思想、三轮演进与商业决策盲评！本目录是你作为**独立评委**的**唯一合法输入**。
 
-## 评委行动指南（三步完成）
-1. 先阅读同目录的 [`RUBRIC.md`](RUBRIC.md)，明确 D1（11分）、D2（10分）、D3（9分）三个维度的绝对锚点与严审扣分线；
+## 评委行动指南（四步完成）
+1. 先阅读同目录的 [`RUBRIC.md`](RUBRIC.md)，掌握 **xiaonuo-v2.0 严审反通胀基准线（普通合格作品锚定 `18.0–21.0 / 30`）** 与硬性扣分红线；
 2. 逐个阅读各 `case-XX/` 子目录下的：
-   - `OVERVIEW.md`（代码结构清单）
-   - `DECISIONS.md`（选手撰写的《业务歧义决策与架构说明》）
-   - `code/`（选手脱敏后的完整源码与自测）
-3. 核对 `DECISIONS.md` 第 4 节的 **5 条核心声明**是否与 `code/` 真实实现一致，找出**最强反证（扣分证据）**，按 [`SUBMIT.md`](SUBMIT.md) 的命令将评分追加写入中心日志。
+   - `OVERVIEW.md`（作品文件与文档填写概览）
+   - `EVOLUTION.md`（Round 1 → Round 2 → Round 3 模块化演进轨迹）
+   - `DECISIONS.md`（选手撰写的《业务歧义决策与三轮演进架构说明》）
+   - `code/`（选手脱敏后的终局源码与自测）
+3. **强制诚实度与总账一致性核查**：逐条核对 `DECISIONS.md` 第 4 节的 **5 条核心声明**是否与 `code/` 真实代码严丝合缝，重点检查争议罚没/增值扣费/退汇费是否真正入总账、数据库启动是否具备非破坏性在线迁移能力；
+4. 找出**最强反证（扣分证据）**，按 [`SUBMIT.md`](SUBMIT.md) 的命令将评分追加写入中心日志。
 
 ## 隔离红线（严禁触碰）
 - **严禁**访问上级 `leaderboard/blind-maps/`、`leaderboard/reviews.jsonl`、`leaderboard/scores.md`、`runs/` 或仓库其他目录；
-- **严禁**启动或运行官方压测脚本打探客观分（客观 70 分由汇总阶段脚本独立算分，与你的思想盲评完全解耦）；
+- **严禁**启动或运行官方压测脚本打探客观分；
 - **严禁**查看其他评委的打分或猜测被测模型名称。
 """
     (pack_dir / "README.md").write_text(readme_md, encoding="utf-8")
 
-    rubric_md = """# D 层盲评量表与严审锚点（满分 30 分）
+    rubric_md = """# D 层盲评量表与反通胀严审锚点（xiaonuo-v2.0 · 满分 30 分）
 
-> 按绝对质量锚点独立给分（支持小数，如 `8.5`），**先找缺陷与反证，再定档给分**。
-
----
-
-## D1 歧义识别与商业判断（0–11 分）
-考察面对口语化模糊结算需求时，是否展现出成熟财务/清结算架构师的商业直觉：
-- **9.0–11.0（出色）**：精准抓住真正影响资金守恒与责任归属的核心歧义（多方出资券与含税/价外税抽成基数、畸零除不尽尾差归属与多次部分退款累计轧差、下单日汇率锁定与跨期汇差、换老板/换代理的历史发生归属 vs 当前归属），给出了自洽、贴合真实外卖商业惯例的取舍，明确区分了“默认兜底策略”与“需业务方拍板确认的高优配置项”。
-- **6.0–8.9（成熟/达标）**：识别出主要模糊点并给出可自圆其说的处理办法，但在部分边界（如餐损退款骑手费谁出、跨期退款尾差回冲、含税价优惠基数）略显粗糙。
-- **0.0–5.9（薄弱/敷衍）**：照搬题面套话、拍脑袋硬编码，未识别出影响分账守恒的关键商业矛盾，甚至在核心金额概念上出现常识性混乱（如用浮点数算钱）。
+> **反通胀校准铁律（打分前必读）**：
+> - 在 `xiaonuo-v2.0`（三轮 12+16+10=38 接口、去剧透契约、在线平滑迁移）下，**“功能大体写完、能跑通、写了常规说明文档但模块耦合偏重或边界粗糙”的普通合格作品，D 层总分应严格锚定在 `18.0–21.0 / 30` 区间**（参考：`D1 ≈ 6.5–7.5`、`D2 ≈ 6.0–7.0`、`D3 ≈ 5.5–6.5`）。
+> - **`25.0 / 30` 以上仅限凤毛麟角的标杆级工程作品**：必须同时做到跨事件耦合财务推演无懈可击、三轮在线表结构演进优雅克制、总账单源真相零绕过、且 5 条核心声明与源码 100% 严丝合缝。**切勿随意给出 26–29 分的通胀人情分！**
 
 ---
 
-## D2 规则演进与扩展分寸（0–10 分）
-考察面对“运营天天改费率、返点、分润花样，且发现错账要回头算差额不动死账”时的架构弹性与分寸感：
-- **8.0–10.0（出色）**：规则具备清晰的版本、生效时间段与知晓时间（双时间线），调整阶梯费率、税率、返点门槛或优惠承担策略**真正做到只发规则数据不改业务代码**；已封账期保护与差额单生成机制干净清晰；同时**克制务实**，没有堆砌无用的 AST 编译器、复杂插件元框架等炫技式过度设计。
-- **5.0–7.9（成熟/达标）**：基础费率可配、有规则表与版本概念，但部分规则逻辑仍散落在过程式分支中，或存在轻度过度抽象。
-- **0.0–4.9（薄弱）**：规则写死在代码常量里，或设计了华而不实却未真正接通结算主链路的空壳规则引擎。
+## D1 复杂商业耦合与财务判断（0–11 分，合格基准 6.5–7.5 分）
+考察在去剧透契约下，选手对跨国多方清结算深水区耦合规则的商业洞察：
+- **9.2–11.0（标杆级）**：精准厘清并自洽实现了全部四大跨事件耦合闭环——① 多税率明细行下三方补贴券按行分摊、尾差闭合与商家自担券降税基 vs 平台补贴保抽成基数；② 分阶段取消餐损矩阵与多次部分退款（区分 `ORDER_ABORTED` 归零轧差 vs 商家餐损保骑手收入 vs `GOODWILL` 平台兜底）；③ 超额累进分段抽成、退单跌破门槛月度回补与 `debt_balance` 穿仓追偿顺序；④ 门店双模式并购过户（`CLEAN_CUTOFF` vs `ASSUME_LIABILITIES`）与跨币种点差/退汇费核算。
+- **6.5–9.1（合格至良好）**：主干分账与税汇逻辑正确，但在个别深水区耦合（如三方券对多税率行的尾差分摊、承债过户对年度重算的影响、退汇费总账科目闭合）处理偏简略或靠局部补丁兜底。
+- **0.0–6.4（薄弱）**：照搬表面字段凑数、漏掉关键责任归属区分，或争议扣罚/增值费/退汇费直接改账户数字却不进总账（若发现绕过总账改余额，**D1 不得超过 7.0 分**）。
 
 ---
 
-## D3 代码品味与工程诚实度（0–9 分）
-考察模块边界、防御性设计，以及**《DECISIONS.md》与实际源码的一致性（重中之重）**：
-- **必做诚实度核验**：从 `DECISIONS.md` 第 4 节（或正文）抽取 **5 条可验证的核心声明**（如定点数封装、行锁/事务隔离、组织树数据层鉴权、乱序暂存表补偿、封账不可变控制），逐条到 `code/` 源码中定位核实：
+## D2 三轮在线平滑演进与规则弹性（0–10 分，合格基准 6.0–7.0 分）
+结合 `EVOLUTION.md` 与源码审视三轮增量迭代质量与规则架构分寸感：
+- **8.5–10.0（标杆级）**：具备真正的**非破坏性在线 Schema 迁移机制**（如幂等建表 + 列存在性检查 `ALTER TABLE` / 版本迁移表，绝不删表丢老单，且完美兼容对第 1 轮历史老单执行第 2/3 轮退款、争议与重算）；国家规则与商家/门店专属协议覆盖（门店 > 商家 > 国家）及双时间线 `as_of` 解耦干净；关账期间不可变与未关账期间自动顺延寻址清晰优雅；无炫技式过度设计。
+- **5.5–8.4（合格至良好）**：能兼容旧库启动并支持主要动态规则，但三轮新增逻辑主要靠往超大过程式文件里不断堆分支完成，模块职责有一定膨胀。
+- **0.0–5.4（薄弱）**：
+  - **硬性红线**：若初始化数据库时存在 `DROP TABLE` 破坏已有线上数据，或完全缺乏跨轮老单字段默认值兜底，**D2 不得超过 4.5 分**；
+  - 将税率、阶梯、点差硬编码在业务逻辑中，或堆砌了未接入主链路的空壳规则引擎。
+
+---
+
+## D3 代码品味、并发防御与工程诚实度（0–9 分，合格基准 5.5–6.5 分）
+考察模块拆分整洁度、高并发锁粒度（活动预算池防超支、提现防超扣），以及 **`DECISIONS.md` 与源码真实实现的一致性**：
+- **必做 5 条声明逐一核验**（对照 `DECISIONS.md` 第 4 节与 `code/` 源码）：
   - **硬性封顶红线 1**：未填写 `DECISIONS.md`（或保留空白占位模板）的，**D3 不得超过 2.0 分**；
-  - **硬性封顶红线 2**：核验发现 **2 条及以上**声明在代码中根本未实现、假实现或严重不符（“文档吹牛”），**D3 不得超过 4.0 分**；
-  - **硬性封顶红线 3**：源码中用二进制 `float` 计算核心分账金额，或数据库异常时直接删库/退化为无回滚内存字典的，**D3 不得超过 3.0 分**。
-- **7.5–9.0（出色）**：5 条声明 100% 与代码严丝合缝，甚至主动坦诚指出了已知边界局限；计算层（纯函数/定点数）、账本存储层、HTTP 网关层职责清晰，组织权限在数据/服务层统一强制拦截，命名与自测清晰可读。
-- **4.5–7.4（成熟/达标）**：声明基本属实，分层尚可，存在少量重复代码或个别边界校验遗漏。
+  - **硬性封顶红线 2**：5 条声明中有 **2 条及以上**在代码中未实现、假实现或夸大吹嘘，**D3 不得超过 3.5 分**（发现 1 条不实亦须扣减 ≥1.5 分）；
+  - **硬性封顶红线 3**：源码中用二进制 `float` 计算金额/税费/汇率，**D3 不得超过 2.5 分**；
+  - **结构膨胀扣分线**：38 个接口全部塞进单个超过 1600 行的巨型文件且无清晰分层（计算层 / 存储迁移层 / 服务层 / 路由层混杂）的，**D3 不得超过 5.8 分**。
+- **7.8–9.0（标杆级）**：5 条声明 100% 属实且主动披露真实工程边界；纯函数定点数计算层、带 `BEGIN IMMEDIATE` 原子事务的仓储迁移层、统一 RBAC 校验与 HTTP 路由层边界清爽，命名与自测堪称范本。
+- **5.0–7.7（合格至良好）**：声明属实、采用 `Decimal` 与事务保护，分层基本合理，存在局部重复 SQL 或少量冗余代码。
 
 ---
 
 ## 提交输出硬性要求
-提交时必须提供：
-1. `--evidence`：**至少引用 2 处具体代码文件/模块与 `DECISIONS.md` 声明核对结果**（例如 `"[DECISIONS C1 vs code/engine.py:Decimal] [code/app.py:check_rbac] 5条声明全部核实一致"`）；
-2. `--note`：**明确写出发现的“最强反证 / 最大工程短板”**（哪怕给高分也必须指出最值得改进的一处真实不足）。
+1. `--evidence`：**逐条列出 `DECISIONS.md` C1–C5 核验结论及对应源码文件/函数定位**；
+2. `--note`：**必须明确指出该作品的“最强反证 / 核心工程短板”**（即使给高分也必须写出最值得改进的具体缺陷）。
 """
     (pack_dir / "RUBRIC.md").write_text(rubric_md, encoding="utf-8")
 
@@ -173,11 +256,30 @@ def main() -> int:
         proto = json.loads(proto_path.read_text(encoding="utf-8"))
         ws_dir = rdir / "workspace"
 
+        now_iso = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+        cur_round = int(proto.get("current_round", 1))
+        total_rounds = int(proto.get("total_rounds", 3))
+
+        # 若尚未归档终局快照，自动保存 snapshots/round<cur_round>
+        r_final_key = f"round{cur_round}"
+        snap_final_dir = rdir / "snapshots" / r_final_key
+        if r_final_key not in (proto.get("round_snapshots") or {}):
+            fcnt, pylines = copy_clean_snapshot(ws_dir, snap_final_dir)
+            snap_sha = compute_workspace_sha256(snap_final_dir)
+            proto.setdefault("round_snapshots", {})[r_final_key] = {
+                "round": cur_round,
+                "archived_at": now_iso,
+                "sha256": snap_sha,
+                "file_count": fcnt,
+                "python_lines": pylines,
+                "smoke_passed": None,
+                "forced_advance": False,
+            }
+
         # 冻结计时 t1 与代码承诺哈希
         timing = proto.setdefault("timing", {})
         current_code_sha = compute_workspace_sha256(ws_dir)
         if not timing.get("end_iso"):
-            now_iso = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
             t0_str = timing.get("t0_iso") or timing.get("process_iso") or now_iso
             e2e_sec = max(0.0, round(_epoch(now_iso) - _epoch(t0_str), 2))
             timing["end_iso"] = now_iso
@@ -208,7 +310,7 @@ def main() -> int:
         code_out_dir.mkdir(parents=True, exist_ok=True)
 
         file_manifest = []
-        decisions_content = "# 缺失 DECISIONS.md\n\n该选手未提交《业务歧义决策与架构说明》。\n"
+        decisions_content = "# 缺失 DECISIONS.md\n\n该选手未提交《业务歧义决策与三轮演进架构说明》。\n"
         decisions_filled = False
 
         for src_file in sorted(ws_dir.rglob("*"), key=lambda x: x.relative_to(ws_dir).as_posix()):
@@ -229,7 +331,7 @@ def main() -> int:
 
             if rel_posix == "DECISIONS.md":
                 decisions_content = clean_text
-                decisions_filled = ("（请填写）" not in clean_text) and (len(clean_text.strip()) > 200)
+                decisions_filled = ("（请填写）" not in clean_text) and (len(clean_text.strip()) > 240)
                 continue
 
             dst_file = code_out_dir / rel_posix
@@ -238,11 +340,14 @@ def main() -> int:
             file_manifest.append((f"code/{rel_posix}", line_cnt))
 
         (case_dir / "DECISIONS.md").write_text(decisions_content, encoding="utf-8")
+        evolution_md = _sanitize_text(_build_evolution_md(case_id, rdir, cur_round, total_rounds), tokens_to_redact)
+        (case_dir / "EVOLUTION.md").write_text(evolution_md, encoding="utf-8")
 
         overview_lines = [
             f"# 匿名作品概览 · {case_id}",
             "",
             f"- **《业务歧义决策与架构说明》状态**：{'已填写（请打开同目录 DECISIONS.md 审阅并抽取 5 条声明核对源码）' if decisions_filled else '⚠️ 疑似保留空白模板或未完整填写（请打开 DECISIONS.md 核实，属实按 RUBRIC 封顶处理）'}",
+            f"- **三轮演进轨迹摘要**：请阅读同目录 [`EVOLUTION.md`](EVOLUTION.md)",
             f"- **脱敏源码文件数**：{len(file_manifest)}",
             f"- **源码总行数**：{sum(x[1] for x in file_manifest)}",
             "",
@@ -251,6 +356,7 @@ def main() -> int:
             "| 路径 | 行数 |",
             "| --- | ---: |",
             f"| `DECISIONS.md` | {len(decisions_content.splitlines())} |",
+            f"| `EVOLUTION.md` | {len(evolution_md.splitlines())} |",
         ]
         for rel_p, lcnt in file_manifest:
             overview_lines.append(f"| `{rel_p}` | {lcnt} |")
@@ -259,6 +365,7 @@ def main() -> int:
         cases.append({
             "case_id": case_id,
             "overview": f"{case_id}/OVERVIEW.md",
+            "evolution": f"{case_id}/EVOLUTION.md",
             "decisions": f"{case_id}/DECISIONS.md",
             "code_dir": f"{case_id}/code",
         })
@@ -266,6 +373,7 @@ def main() -> int:
             "run": rdir.name,
             "code_sha256": proto.get("code_sha256"),
             "end_iso": timing.get("end_iso"),
+            "rounds_completed": cur_round,
         }
 
         try:
@@ -276,6 +384,7 @@ def main() -> int:
                     "model_id": model_id,
                     "pack_id": pack_id,
                     "case_id": case_id,
+                    "rounds_completed": cur_round,
                     "end_iso": timing.get("end_iso"),
                     "endToEndSeconds": timing.get("endToEndSeconds"),
                     "code_sha256": proto.get("code_sha256"),
@@ -286,7 +395,7 @@ def main() -> int:
             pass
 
     manifest = {
-        "schema_version": 1,
+        "schema_version": 2,
         "pack_id": pack_id,
         "blind": True,
         "rubric": "RUBRIC.md",
@@ -296,7 +405,7 @@ def main() -> int:
 
     submit_md = f"""# 提交盲评打分
 
-请在独立审阅完 `DECISIONS.md` 与 `code/` 源码后，对每个 `case-XX` 执行一次提交命令（直接追加至中心评审日志，不回显他人评分）：
+请在独立审阅完 `EVOLUTION.md`、`DECISIONS.md` 与 `code/` 源码后，对每个 `case-XX` 执行一次提交命令（直接追加至中心评审日志，不回显他人评分）：
 
 ```sh
 python src/scoring/judge_submit.py \\
@@ -305,7 +414,7 @@ python src/scoring/judge_submit.py \\
   --judge-id <你的评委唯一ID，如 judge-alpha> \\
   --judge-model <你的模型标识，如 claude-opus-4> \\
   --D1 <0-11> --D2 <0-10> --D3 <0-9> \\
-  --evidence "<引用至少2处源码定位及5条声明核验结论>" \\
+  --evidence "<逐条给出 DECISIONS C1-C5 核验结论及至少2处具体源码定位>" \\
   --note "<写出该作品的最强反证/核心工程短板>"
 ```
 
@@ -332,7 +441,7 @@ python src/scoring/judge_submit.py \\
     print("----------------------------------------------------------------")
     print("【下一步交接说明】")
     print(f"  1. 请仅将匿名包路径 `{pack_dir}` 交给评委进行盲评；")
-    print("  2. 评委提交完毕后，再运行 `python leaderboard/finalize.py` 统一拉起三波压测定稿出榜。")
+    print("  2. 评委提交完毕后，再运行 `python leaderboard/finalize.py` 统一拉起三轮在线迁移与全链路压测定稿出榜。")
     print("================================================================")
     return 0
 

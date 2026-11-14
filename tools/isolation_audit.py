@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""角色隔离与防篡改审计工具（isolation_audit.py）。
+"""角色隔离与防篡改审计工具（isolation_audit.py · xiaonuo-v2.0）。
 
-核查四项核心隔离纪律：
-1. 仓库核心压测与计分脚本哈希是否与开局 protocol.json 记录的 env_commit 一致；
-2. 选手打包冻结 t1 后的沙盒源码哈希是否与 code_sha256 一致（防打完卡后偷偷补改代码）；
-3. 临时草稿目录 draft/ 是否已按规定清空；
-4. 匿名盲评包 leaderboard/blind/<pack_id>/ 是否彻底脱敏（零模型真名泄露、零客观分数泄露、零数据库二进制残留）。
+核查五项核心隔离纪律：
+1. 仓库核心压测、阶段契约与计分脚本哈希是否与开局 protocol.json 记录的 env_commit 一致；
+2. 各轮归档快照（snapshots/round1..3）哈希是否与 protocol.json 记录的 sha256 一致；
+3. 选手打包冻结 t1 后的终局沙盒源码哈希是否与 code_sha256 一致（防打完卡后偷偷补改代码）；
+4. 临时草稿目录 draft/ 是否已按规定清空；
+5. 匿名盲评包 leaderboard/blind/<pack_id>/ 是否彻底脱敏（零模型真名泄露、零客观分数/墙钟耗时泄露、零数据库残留）。
 """
 from __future__ import annotations
 
@@ -37,6 +38,15 @@ FORBIDDEN_BLIND_FILES = {
     "token_usage.json",
 }
 FORBIDDEN_BLIND_SUFFIXES = {".db", ".sqlite", ".sqlite3", ".db-wal", ".db-shm"}
+FORBIDDEN_SCORE_KEYWORDS = (
+    "A_outcome",
+    "B_efficiency",
+    "C_quality",
+    "total_objective_70",
+    "A1_round1_core",
+    "A4_migration_regression",
+    "endToEndSeconds",
+)
 
 
 def audit_isolation(
@@ -59,7 +69,7 @@ def audit_isolation(
         if leftovers:
             issues.append(f"draft/ 目录未清空，残留文件: {leftovers[:5]}")
 
-    # 2. 检查每个 run 的环境承诺与 t1 代码冻结承诺
+    # 2. 检查每个 run 的环境承诺、各轮快照哈希与 t1 代码冻结承诺
     checked_runs = 0
     if runs_dir.exists():
         for rdir in sorted(runs_dir.iterdir()):
@@ -71,6 +81,18 @@ def audit_isolation(
             recorded_env = proto.get("env_commit")
             if recorded_env and recorded_env != current_env:
                 issues.append(f"运行 {rdir.name} 的 env_commit 与当前仓库评分脚本哈希不一致（疑似中途修改评测脚本）")
+
+            for rkey, smeta in (proto.get("round_snapshots") or {}).items():
+                expected_snap_sha = (smeta or {}).get("sha256")
+                snap_path = rdir / "snapshots" / rkey
+                if expected_snap_sha:
+                    if not snap_path.is_dir():
+                        issues.append(f"运行 {rdir.name} 缺失已登记的轮次快照目录: snapshots/{rkey}")
+                    else:
+                        actual_snap_sha = compute_workspace_sha256(snap_path)
+                        if actual_snap_sha != expected_snap_sha:
+                            issues.append(f"运行 {rdir.name} 的轮次快照 snapshots/{rkey} 哈希不匹配（疑似事后篡改历史轮次代码）")
+
             frozen_sha = proto.get("code_sha256")
             ws = rdir / "workspace"
             if frozen_sha and ws.exists():
@@ -93,6 +115,9 @@ def audit_isolation(
     if blind_dir.exists():
         for pdir in sorted(blind_dir.iterdir()):
             if not pdir.is_dir():
+                continue
+            has_files = any(f.is_file() for f in pdir.rglob("*"))
+            if not has_files:
                 continue
             checked_packs += 1
             pid = pdir.name
@@ -119,10 +144,9 @@ def audit_isolation(
                 for tok in secret_tokens:
                     if re.search(re.escape(tok), content, flags=re.IGNORECASE):
                         issues.append(f"盲评包 {pid}/{f.relative_to(pdir)} 泄露模型或运行身份标识: {tok!r}")
-                # 严禁出现客观分字段字样
-                for score_kw in ("A_outcome", "B_efficiency", "C_quality", "total_objective_70"):
+                for score_kw in FORBIDDEN_SCORE_KEYWORDS:
                     if score_kw in content:
-                        issues.append(f"盲评包 {pid}/{f.relative_to(pdir)} 疑似混入客观分字段: {score_kw}")
+                        issues.append(f"盲评包 {pid}/{f.relative_to(pdir)} 疑似混入客观分或计时字段: {score_kw}")
 
     return {
         "ok": len(issues) == 0,
@@ -133,7 +157,7 @@ def audit_isolation(
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="执行基准隔离、代码冻结与盲评包脱敏审计")
+    ap = argparse.ArgumentParser(description="执行基准隔离、轮次快照完整性、代码冻结与盲评包脱敏审计")
     ap.add_argument("--runs-dir", default=None)
     ap.add_argument("--blind-dir", default=None)
     ap.add_argument("--blind-maps-dir", default=None)
@@ -154,7 +178,7 @@ def main() -> int:
 
     print(f"隔离与脱敏审计：检查运行目录 {rep['checked_runs']} 个，盲评包 {rep['checked_packs']} 个")
     if rep["ok"]:
-        print("OK：未发现脚本篡改、代码冻结点后改动、草稿残留或盲评身份/客观分泄露。")
+        print("OK：未发现脚本篡改、轮次快照损坏、代码冻结点后改动、草稿残留或盲评身份/客观分泄露。")
         return 0
     for iss in rep["issues"]:
         print("  !! " + iss)

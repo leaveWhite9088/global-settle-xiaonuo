@@ -1,48 +1,48 @@
-# 赛制协议与信任域规范 · global-settle-xiaonuo v1.0
+# 赛制协议与信任域规范 · global-settle-xiaonuo v2.0
 
-> 本文档面向**评委、出榜汇总方与基准维护人员**，完整定义同仓闭环工作流、两角色隔离边界、网关契约与四大会计铁律。被测模型选手仅允许阅读 `AGENTS.md §0–§1` 与其专属沙盒内的 `TASK.md` / `CONTRACT.md`。
+> 本文档面向**评委、出榜汇总方与基准维护人员**，完整定义同仓两角色闭环工作流、三轮自助演进快照协议、去剧透网关契约与四大会计工程铁律。被测模型选手仅允许阅读 `AGENTS.md §0–§1` 与其专属沙盒内已解锁的 `TASK*.md` / `CONTRACT*.md`。
 
 ---
 
-## 1. 两个信任域与同仓衔接流转
+## 1. 两个信任域与三轮演进流转
 
 评测在同一仓库中由**被测试者**与**评委**两个角色直接衔接，按严格时序推进：
 
 1. **被测试者开局（`tools/start_run.py`）**：
-   - 记录起点时间 `t0`（支持外部 `--t0` 或进程当前时间），计算核心评测脚本的联合哈希 `env_commit` 写入 `runs/<名>/protocol.json`；
-   - 将 `src/sandbox_template/` 复制释放到 `runs/<名>/workspace/`，并在 `leaderboard/runs_log.jsonl` 登记开局事件。
-2. **被测试者开发与打包交接（`src/scoring/judge_pack.py`）**：
-   - 选手仅在 `runs/<名>/workspace/` 内完成 Python 服务开发、通过公开连通性冒烟 `smoke_public.py`、填写 `DECISIONS.md` 与 `token_usage.json`；
-   - 运行 `judge_pack.py` 冻结结束时钟 `t1`（`end_iso`），锁定此时沙盒全部源码与文档的 `code_sha256` 哈希（防止冻结计时后继续偷改代码刷 B2 时间分）；
-   - 自动抹除模型名、运行目录名、本机路径特征，生成纯思想匿名包 `leaderboard/blind/<pack_id>/` 与私有映射 `leaderboard/blind-maps/<规范模型ID>.<pack_id>.blind-map.json`，随后将匿名包路径交接给评委。
-   - **铁律**：此阶段绝不运行三波压测，盲评包内绝不含客观分、耗时或测试结果。
-3. **评委独立盲评（`src/scoring/judge_submit.py`）**：
+   - 记录起点时间 `t0`，计算核心评测脚本与阶段题库的联合哈希 `env_commit` 写入 `runs/<名>/protocol.json`（`schema_version: 2`, `current_round: 1`）；
+   - 将第 1 轮模板 `src/sandbox_template/`（12 个接口）释放到 `runs/<名>/workspace/`，并在 `leaderboard/runs_log.jsonl` 登记开局事件。
+2. **被测试者两轮自助进阶（`tools/next_round.py`）**：
+   - 选手在完成第 1 轮（12 接口）后运行 `tools/next_round.py --model <名>`：工具先执行当前轮次 `smoke_public.py` 门禁自检（若确需软绕过须显式传 `--force-advance` 并留痕），随后将当前干净源码归档至 `runs/<名>/snapshots/round1/` 并计算 SHA-256 写入 `protocol.json → round_snapshots`，最后将 `src/stages/round2/` 解锁进沙盒；
+   - 完成第 2 轮（累计 28 接口）后再次运行 `tools/next_round.py --model <名>`，同理归档 `snapshots/round2/` 并解锁 `src/stages/round3/`（累计 38 接口）。
+3. **被测试者收官打包交接（`src/scoring/judge_pack.py`）**：
+   - 完成全部 3 轮开发、填写 `DECISIONS.md` 与 `token_usage.json` 后，运行 `judge_pack.py` 冻结结束时钟 `t1`（`end_iso`），归档 `snapshots/round3/` 并锁定终局 `code_sha256`；
+   - 自动抹除模型名、运行目录名与本机路径特征，对比三轮快照自动生成模块演进体积表 `EVOLUTION.md`，输出纯思想匿名包 `leaderboard/blind/<pack_id>/` 与私有映射 `leaderboard/blind-maps/<规范模型ID>.<pack_id>.blind-map.json`。
+   - **铁律**：打包阶段绝不运行官方压测，盲评包内绝不含任何客观分、耗时或测试结果。
+4. **评委独立盲评（`src/scoring/judge_submit.py`）**：
    - 评委仅接触 `leaderboard/blind/<pack_id>/`；
-   - 围绕 D1（商业判断 11）、D2（规则演进 10）、D3（代码品味与文档诚实度 9）独立打分，逐条核验 `DECISIONS.md` 的 5 条核心声明与源码一致性，将评分原子追加至 `leaderboard/reviews.jsonl`（不回显他人分数）。
-4. **评委收官压测与出榜（`leaderboard/finalize.py`）**：
-   - 盲评全部提交完毕后，运行隔离与时间审计并执行 `leaderboard/finalize.py`；
-   - 校验 `env_commit` 与 `code_sha256` 完整性；
-   - 现场逐个拉起选手沙盒进程，执行三波确定性标准压测（`score_run.py`）算出定稿客观分 `A + B + C = 70`；
-   - 聚合中心日志 `D = 30`，生成 `leaderboard/scores.md` 与 `leaderboard/verdicts/<模型>.json`，并执行时间重叠审计。
+   - 按防通胀锚定标尺围绕 D1（商业判断 11）、D2（三轮演进架构 10）、D3（代码品味与诚实度 9）独立打分，逐条核验 `DECISIONS.md` 的 5 条声明与源码一致性，将评分原子追加至 `leaderboard/reviews.jsonl`（只写不读）。
+5. **评委收官压测与出榜（`leaderboard/finalize.py`）**：
+   - 盲评全部收齐后，先运行 `isolation_audit.py --strict` 与 `timing_audit.py runs --strict`，再执行 `leaderboard/finalize.py`；
+   - 逐个核验 `env_commit`、三轮 `round_snapshots` SHA-256 与终局 `code_sha256`；
+   - 现场在**同一个 SQLite 库文件**上依次拉起 `snapshots/round1 → snapshots/round2 → workspace`，执行在线平滑迁移与三波高耦合压测（`score_run.py`），定稿 `A + B + C = 70` 分；
+   - 合并中心日志 `D = 30` 分，生成 `leaderboard/scores.md` 与 `leaderboard/verdicts/<模型>.json`。
 
 ---
 
-## 2. 网关通信外壳协议概览
+## 2. 去剧透网关通信外壳概览（38 个业务接口 + 2 个管理接口）
 
-详见沙盒模板 `src/sandbox_template/CONTRACT.md`：
-- **启动约定**：`python app.py --host 127.0.0.1 --port <PORT> --db <DB_PATH>`，仅依赖 Python 3.12 标准库，持久化落盘至 `<DB_PATH>`。
-- **管理接口**：`GET /health`（含 `db_queries_total` 计数）、`POST /admin/reset`。
-- **配置与组织接口**：`POST /api/v1/orgs/upsert`、`POST /api/v1/rules/publish`、`POST /api/v1/fx-rates/upsert`。
-- **交易与对账接口**：`POST /api/v1/events/order`、`POST /api/v1/events/refund`、`POST /api/v1/disputes`、`POST /api/v1/withdrawals`、`POST /api/v1/reconciliation/bank-statements`。
-- **账期与跨期重算接口**：`POST /api/v1/periods/close`、`POST /api/v1/rebates/recalculate`。
-- **审计查询与快照导出接口**：`GET /api/v1/accounts/<id>/balance`、`GET /api/v1/orders/<id>/explain`、`GET /api/v1/orgs/<id>/ledger`、`GET /api/v1/audit/snapshot`（均支持 `?as_of=<ISO>` 历史知晓时点查询与 `X-Actor-Id` 上下级权限控制）。
-- **故障注入约定**：支持请求头 `X-Fault-After-Writes: <N>` 与 `X-Fault-Inject: <STAGE>`，用于在事务中途验证数据库回滚原子性。
+详见 `src/sandbox_template/CONTRACT.md`、`src/stages/round2/CONTRACT_ROUND2.md` 与 `src/stages/round3/CONTRACT_ROUND3.md`：
+- **设计原则**：契约文件仅锁死 HTTP 方法、路径、请求头、JSON 键名与状态码枚举，**绝不剧透税基剥离、预算分摊、累进回补、承债过户或五方配平等内部业务算法**。
+- **Round 1（`#01`–`#12`）**：组织树注册与查询、骑手档案、国家结算规则发布与查询、门店营业状态管理、正向建单/取消/完单、T+N 在途担保款释放、账户余额查询、订单分账明细解释。
+- **Round 2（`#13`–`#28`）**：三方共担营销预算池与领券查询、门店/商家专属费率协议覆盖、月度超额累进分段结算回补、多次售后部分退款、争议开启/仲裁/查询、增值服务扣费、欠款主动追偿（`clawback`）、组织分录查询、骑手账单、商家税票预览。
+- **Round 3（`#29`–`#38`）**：外汇牌价录入与含点差折算报价、双模式门店并购过户、多主体跨币种提现申请与查询、银行水单批量含费核销与无单号子集凑单、银行退汇重入账、账期封存锁定、跨期追溯规则重算、总部全量双时间线审计快照导出。
+- **故障注入约定**：通过 `db.py` 钩子识别请求头 `X-Fault-After-Writes: <N>`，在第 `N` 次写语句执行后立即抛出模拟 I/O 中断，严格检验多表事务原子回滚。
 
 ---
 
 ## 3. 四大会计与工程铁律
 
-1. **分账守恒铁律**：任意订单与任意账本分录中，`merchant + platform + agent + rider + tax` 五方变动之和必须精确等于顾客实付现金变动（定点数十进制字符串，匹配币种小数位数，零二进制浮点误差）；订单经单次或多次部分退款累计退满 100% 后（含退骑手费场景），五方净额必须严格归零。
-2. **历史不可变与差额追溯铁律**：一旦账期通过 `/periods/close` 封存，该账期原始分录禁止被篡改或删除；后续跨月退款、动态回溯改费率及年度返点重算必须向开放账期写入独立 `REFUND` / `ADJUSTMENT` 差额分录，且传入历史 `as_of` 时点必须精确还原当时的账面认知。
-3. **并发安全与乱序幂等铁律**：跨渠道重复推送、逆向事件（部分退款、全额取消、银行打款回单）早于正向事件到达时不得报错或算重算漏，事件齐备后最终账目必须与正序执行一致；高并发提现争抢下 `available_balance` 绝不允许出现负数。
-4. **事务原子干净铁律**：多步分账、批量银行流水对账或跨期返点重算中途发生异常中断时，数据库必须完整回滚至请求前状态，不留半截脏账，且去除异常后重试可正常恢复入账。
+1. **五方总账分毫守恒与退尽归零铁律**：任意订单及任意总账分录中，`merchant_delta + platform_delta + agent_delta + rider_delta + tax_delta` 必须精确等于 `customer_cash_delta`（十进制字符串定点数，严匹配币种精度位，零浮点伪影）；经单次或多次不整除部分退款累计退满 100% 后，五方净额严格归零。
+2. **历史封账不可变与双时间线回溯铁律**：账期一经 `/periods/close` 封存，其历史分录永久只读不可篡改；后续跨月退款、承债过户后老单调账与回溯规则重算必须自动路由至开放账期生成差额调整分录，且任意查询携带 `?as_of=<ISO>` 时必须精确还原该知晓时点的历史账面。
+3. **多资金池并发零超扣与全逆序幂等铁律**：营销活动预算池、账户可用余额池与争议冻结池在高并发交叉争抢下严禁超支或扣穿成负可用余额；三阶段逆序到达事件（如先退单→再完单→最后建单；先到银行水单→后提现）必须暂存并在前置事件补齐后自动收敛至正序一致状态，异构篡改载荷须返回 `409`。
+4. **在线平滑升级零丢数与事务原子回滚铁律**：Round 2 / Round 3 启动挂载前序轮次 SQLite 数据库时严禁删表丢数，老订单必须无缝支持新轮次退款/争议/过户；任何跨表写链路中途抛错必须 100% 原子回滚至请求前状态且支持干净重试。

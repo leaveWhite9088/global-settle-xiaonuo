@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""双基线端到端冒烟产物断言脚本（供 tests/smoke.ps1 调用）。"""
+"""xiaonuo-v2.0 三轮演进双基线端到端冒烟产物断言脚本（供 tests/smoke.ps1 调用）。"""
 from __future__ import annotations
 
 from pathlib import Path
@@ -25,6 +25,9 @@ def main() -> int:
 
     ref_sc = json.loads((tmp / "runs" / "RefModel-s1" / "评分.json").read_text(encoding="utf-8"))
     ref_res = json.loads((tmp / "runs" / "RefModel-s1" / "result.json").read_text(encoding="utf-8"))
+    assert ref_res["missing_round_snapshots"] is False, "RefModel-s1 必须包含完整的三轮真实快照"
+    assert len(set(ref_res["round_dirs"])) == 3, f"RefModel-s1 应依次挂载 3 个不同快照目录: {ref_res['round_dirs']}"
+
     rep = ref_res["report"]
     all_checks = (
         rep["wave1"]["a1_checks"]
@@ -41,11 +44,16 @@ def main() -> int:
         return 1
 
     assert ref_sc["A_outcome"] == 30.0, f"期望 A=30.0, 实际 {ref_sc}"
+    assert ref_sc["A_detail"]["A1_round1_core"] == 7.0, f"期望 A1=7.0, 实际 {ref_sc}"
+    assert ref_sc["A_detail"]["A2_round2_coupled"] == 11.0, f"期望 A2=11.0, 实际 {ref_sc}"
+    assert ref_sc["A_detail"]["A3_round3_global"] == 8.0, f"期望 A3=8.0, 实际 {ref_sc}"
+    assert ref_sc["A_detail"]["A4_migration_regression"] == 4.0, f"期望 A4=4.0, 实际 {ref_sc}"
     assert ref_sc["C_quality"] == 25.0, f"期望 C=25.0, 实际 {ref_sc}"
-    assert ref_sc["B_detail"]["B2_time10"] == 10.0, f"10分钟开发耗时期望 B2=10.0, 实际 {ref_sc}"
-    assert ref_sc["B_detail"]["B1_runtime5"] >= 4.0, f"参考实现 B1 偏低: {ref_sc}"
+    assert ref_sc["B_detail"]["B2_time9"] == 9.0, f"10分钟开发耗时期望 B2=9.0, 实际 {ref_sc}"
+    assert ref_sc["B_detail"]["B1_runtime6"] >= 4.5, f"参考实现 B1 偏低: {ref_sc}"
     assert ref_sc["A_detail"]["invariant1_violations"] == 0
     assert ref_sc["A_detail"]["invariant2_violations"] == 0
+    assert ref_sc["A_detail"]["regression_broken_count"] == 0
     assert ref_sc["C_detail"]["overdraw_violations"] == 0
     assert ref_sc["C_detail"]["dirty_rollback_violations"] == 0
 
@@ -61,8 +69,8 @@ def main() -> int:
     ref_total = verdict_ref["mean"]["total"]
     stub_total = verdict_stub["mean"]["total"]
     print(
-        f"双基线严格断言全部通过！RefModel 总分={ref_total:.2f}/100"
-        f"（三波共 {len(all_checks)} 项断言 100% 全绿），EmptyStub 总分={stub_total:.2f}/100"
+        f"三轮在线迁移与双基线严格断言全部通过！RefModel 总分={ref_total:.2f}/100"
+        f"（三轮演进 + 三波共 {len(all_checks)} 项断言 100% 全绿），EmptyStub 总分={stub_total:.2f}/100"
     )
     return 0
 

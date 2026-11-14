@@ -1,9 +1,9 @@
-﻿# 端到端双基线自检脚本（tests/smoke.ps1）
+﻿# 端到端双基线自检脚本（xiaonuo-v2.0 · tests/smoke.ps1）
 # 验证范围：
-#   1. 仓库全量 Python 语法编译检查（py_compile）
-#   2. 计分插值、封顶、盲评日志与时间/隔离审计单元测试
-#   3. 基线一（空壳沙盒 EmptyStub）：未实现状态下压测全流程不崩溃、准确得 0 分
-#   4. 基线二（参考实现 RefModel-s1）：开局 -> 公开冒烟 -> 打包脱敏 -> 隔离审计 -> 多评委盲评 -> 汇总拉起三波压测 -> 100% 通过四大财务铁律并出榜
+#   1. 仓库全量 Python 字节码语法编译检查（py_compile）
+#   2. 计分插值、跨轮回退扣分、封顶、盲评日志与三轮快照隔离审计单元测试
+#   3. 基线一（空壳沙盒 EmptyStub）：未实现状态下 next_round 门禁拦截、强制推进、打包与压测零分不崩溃
+#   4. 基线二（参考实现 RefModel-s1）：模拟真实 Round 1 (12接口) -> next_round -> Round 2 (28接口, ALTER TABLE) -> next_round -> Round 3 (38接口) 全生命周期闭环、EVOLUTION.md 生成、多评委盲评与挂载同一 SQLite 库在线升级 100% 全绿出榜
 
 $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -13,7 +13,7 @@ Set-Location $Root
 
 Write-Host "== [1/6] 全量 Python 字节码语法校验 ==" -ForegroundColor Cyan
 python -c "
-import pathlib, py_compile, sys
+import pathlib, py_compile
 root = pathlib.Path('.')
 files = [p for d in ('src', 'tools', 'leaderboard', 'tests') for p in (root / d).rglob('*.py')]
 for f in sorted(files):
@@ -42,17 +42,30 @@ $RunsLog      = Join-Path $TmpDir "runs_log.jsonl"
 $ScoresMd     = Join-Path $TmpDir "scores.md"
 
 try {
-    Write-Host "== [3/6] 基线一：未实现空壳沙盒（EmptyStub）防崩溃与零分校验 ==" -ForegroundColor Cyan
+    Write-Host "== [3/6] 基线一：未实现空壳沙盒（EmptyStub）三轮门禁拦截与零分防崩溃校验 ==" -ForegroundColor Cyan
     $t0Stub = (Get-Date).AddMinutes(-8).ToString("yyyy-MM-ddTHH:mm:sszzz")
     python tools/start_run.py --model EmptyStub --t0 $t0Stub --runs-dir $RunsDir --runs-log $RunsLog
     if ($LASTEXITCODE -ne 0) { throw "EmptyStub start_run 失败" }
 
-    # 空壳沙盒运行公开冒烟应返回非 0（501 未实现）
+    # 空壳沙盒直接调 next_round（不带 --force-advance）必须被冒烟门禁拦截
     $ErrorActionPreference = "Continue"
-    python "$RunsDir/EmptyStub/workspace/smoke_public.py" > $null 2>&1
-    $stubSmokeCode = $LASTEXITCODE
+    python tools/next_round.py --model EmptyStub --runs-dir $RunsDir --runs-log $RunsLog > $null 2>&1
+    $gateCode = $LASTEXITCODE
     $ErrorActionPreference = "Stop"
-    if ($stubSmokeCode -eq 0) { throw "空壳沙盒 smoke_public.py 不应返回退出码 0" }
+    if ($gateCode -eq 0) { throw "空壳沙盒未带 --force-advance 时不应通过 next_round 门禁" }
+
+    # 未完成全部 3 轮直接 judge_pack（不带 --allow-incomplete-rounds）也必须被拦截
+    $ErrorActionPreference = "Continue"
+    python src/scoring/judge_pack.py --model EmptyStub --runs-dir $RunsDir --blind-dir $BlindDir --blind-maps-dir $BlindMapsDir --runs-log $RunsLog > $null 2>&1
+    $packEarlyCode = $LASTEXITCODE
+    $ErrorActionPreference = "Stop"
+    if ($packEarlyCode -eq 0) { throw "未完成 3 轮时默认 judge_pack 不应直接放行" }
+
+    # 显式使用 --force-advance 推进两轮至 Round 3 再打包
+    python tools/next_round.py --model EmptyStub --runs-dir $RunsDir --runs-log $RunsLog --force-advance
+    if ($LASTEXITCODE -ne 0) { throw "EmptyStub Round 1->2 force-advance 失败" }
+    python tools/next_round.py --model EmptyStub --runs-dir $RunsDir --runs-log $RunsLog --force-advance
+    if ($LASTEXITCODE -ne 0) { throw "EmptyStub Round 2->3 force-advance 失败" }
 
     python src/scoring/judge_pack.py --model EmptyStub --runs-dir $RunsDir --blind-dir $BlindDir --blind-maps-dir $BlindMapsDir --runs-log $RunsLog
     if ($LASTEXITCODE -ne 0) { throw "EmptyStub judge_pack 失败" }
@@ -70,31 +83,47 @@ try {
         --review-log $ReviewLog
     if ($LASTEXITCODE -ne 0) { throw "EmptyStub judge_submit 失败" }
 
-    Write-Host "== [4/6] 基线二：参考标准实现（RefModel-s1）全链路闭环与盲评防重检验 ==" -ForegroundColor Cyan
+    Write-Host "== [4/6] 基线二：参考标准实现（RefModel-s1）真实三轮渐进迁移与盲评防重检验 ==" -ForegroundColor Cyan
     $t0Ref = (Get-Date).AddMinutes(-10).ToString("yyyy-MM-ddTHH:mm:sszzz")
     python tools/start_run.py --model RefModel-s1 --t0 $t0Ref --runs-dir $RunsDir --runs-log $RunsLog
     if ($LASTEXITCODE -ne 0) { throw "RefModel-s1 start_run 失败" }
 
-    # 覆盖放入内置参考实现源码与决策文档（保留沙盒自带的 db.py / TASK.md / CONTRACT.md / smoke_public.py）
-    Copy-Item -Path "src/reference_solution/*" -Destination "$RunsDir/RefModel-s1/workspace/" -Recurse -Force
+    $RefWs = "$RunsDir/RefModel-s1/workspace"
+    Copy-Item -Path "src/reference_solution/*" -Destination $RefWs -Recurse -Force
 
-    python "$RunsDir/RefModel-s1/workspace/smoke_public.py"
-    if ($LASTEXITCODE -ne 0) { throw "参考实现公开冒烟脚本 smoke_public.py 未通过" }
+    # --- 阶段一：锁定 STAGE_LEVEL = 1（仅暴露第 1 轮表结构与 12 个接口），真实通过 R1 门禁并归档 round1 快照 ---
+    $schemaPath = Join-Path $RefWs "schema.py"
+    (Get-Content $schemaPath -Raw -Encoding UTF8).Replace('int(os.environ.get("GS_SCHEMA_STAGE") or 3)', 'int(os.environ.get("GS_SCHEMA_STAGE") or 1)') | Set-Content -Path $schemaPath -Encoding UTF8 -NoNewline
+
+    python tools/next_round.py --model RefModel-s1 --runs-dir $RunsDir --runs-log $RunsLog
+    if ($LASTEXITCODE -ne 0) { throw "RefModel-s1 Round 1 真实冒烟门禁与解锁 Round 2 失败" }
+
+    # --- 阶段二：升级 STAGE_LEVEL = 2（暴露增量 ALTER TABLE 与累计 28 个接口），真实通过 R2 门禁并归档 round2 快照 ---
+    (Get-Content $schemaPath -Raw -Encoding UTF8).Replace('int(os.environ.get("GS_SCHEMA_STAGE") or 1)', 'int(os.environ.get("GS_SCHEMA_STAGE") or 2)') | Set-Content -Path $schemaPath -Encoding UTF8 -NoNewline
+
+    python tools/next_round.py --model RefModel-s1 --runs-dir $RunsDir --runs-log $RunsLog
+    if ($LASTEXITCODE -ne 0) { throw "RefModel-s1 Round 2 真实冒烟门禁与解锁 Round 3 失败" }
+
+    # --- 阶段三：升级 STAGE_LEVEL = 3（暴露全部 38 个业务接口），跑通全量累积冒烟并打包 ---
+    (Get-Content $schemaPath -Raw -Encoding UTF8).Replace('int(os.environ.get("GS_SCHEMA_STAGE") or 2)', 'int(os.environ.get("GS_SCHEMA_STAGE") or 3)') | Set-Content -Path $schemaPath -Encoding UTF8 -NoNewline
+
+    python "$RefWs/smoke_public.py"
+    if ($LASTEXITCODE -ne 0) { throw "参考实现 Round 3 全量 38 接口冒烟脚本未通过" }
 
     @"
 {
-  "input_tokens": 42000,
-  "output_tokens": 11500,
-  "total_tokens": 53500,
+  "input_tokens": 96000,
+  "output_tokens": 28500,
+  "total_tokens": 124500,
   "source": "self_report",
-  "note": "smoke test sample"
+  "note": "v2.0 3-round smoke test sample"
 }
 "@ | Set-Content -Path "$RunsDir/RefModel-s1/token_usage.json" -Encoding UTF8
 
     python src/scoring/judge_pack.py --model RefModel-s1 --runs-dir $RunsDir --blind-dir $BlindDir --blind-maps-dir $BlindMapsDir --runs-log $RunsLog
     if ($LASTEXITCODE -ne 0) { throw "RefModel-s1 judge_pack 失败" }
 
-    # 执行严格隔离审计与时间重叠审计
+    # 执行严格隔离审计（含核验三轮快照 SHA-256 与 EVOLUTION.md 脱敏）与时间重叠审计
     python tools/isolation_audit.py --runs-dir $RunsDir --blind-dir $BlindDir --blind-maps-dir $BlindMapsDir --draft-dir $DraftDir --strict
     if ($LASTEXITCODE -ne 0) { throw "isolation_audit 严格检查未通过" }
     python tools/timing_audit.py $RunsDir --strict
@@ -104,13 +133,17 @@ try {
     $refMap = Get-Content $refMapFile.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
     $refPackDir = Join-Path $BlindDir $refMap.pack_id
 
+    if (-not (Test-Path (Join-Path $refPackDir "case-01/EVOLUTION.md"))) {
+        throw "匿名盲评包缺少三轮演进对比文件 case-01/EVOLUTION.md"
+    }
+
     # 两位独立评委盲评打分 + 验证同一评委重复提交被退出码 2 拦截
     python src/scoring/judge_submit.py `
         --pack-dir $refPackDir --case-id case-01 `
         --judge-id judge-alpha --judge-model claude-opus `
         --D1 10.5 --D2 9.5 --D3 8.5 `
-        --evidence "[DECISIONS C1-C5 vs code/engine.py & code/app.py] 5条声明与定点数/封账/鉴权/回滚源码完全一致" `
-        --note "高并发写锁采用 SQLite BEGIN IMMEDIATE 全局串行，跨分片吞吐仍有演进空间" `
+        --evidence "[DECISIONS C1-C5 vs code/service.py & code/schema.py] 5条声明与五方守恒/ALTER TABLE在线迁移/回滚完全一致" `
+        --note "高并发写锁采用 SQLite BEGIN IMMEDIATE 串行，跨分片吞吐仍有演进空间" `
         --review-log $ReviewLog
     if ($LASTEXITCODE -ne 0) { throw "RefModel 评委1 提交失败" }
 
@@ -130,15 +163,15 @@ try {
         --pack-dir $refPackDir --case-id case-01 `
         --judge-id judge-beta --judge-model gemini-pro `
         --D1 9.5 --D2 9.0 --D3 8.5 `
-        --evidence "[code/engine.py:settle_order & refund_order] 尾差回冲与双时间线规则匹配准确" `
-        --note "外汇牌价查询未做内存热点缓存" `
+        --evidence "[code/calculator.py & code/service.py] 三方补贴券税基剥离、承债过户与子集凑单精确自洽" `
+        --note "水单子集和回溯在大规模待核销单数下可进一步引入动态规划剪枝" `
         --review-log $ReviewLog
     if ($LASTEXITCODE -ne 0) { throw "RefModel 评委2 提交失败" }
 
     python src/scoring/review_merge.py --log $ReviewLog --out "$TmpDir/merged_reviews.json"
     if ($LASTEXITCODE -ne 0) { throw "review_merge 失败" }
 
-    Write-Host "== [5/6] 统一拉起三波确定性标准压测并合成排行榜（finalize.py） ==" -ForegroundColor Cyan
+    Write-Host "== [5/6] 统一挂载三轮快照执行在线 SQLite 迁移与三波压测出榜（finalize.py） ==" -ForegroundColor Cyan
     python src/scoring/finalize.py `
         --runs-dir $RunsDir `
         --blind-maps-dir $BlindMapsDir `
@@ -148,16 +181,16 @@ try {
         --runs-log $RunsLog
     if ($LASTEXITCODE -ne 0) { throw "finalize.py 全量出榜失败" }
 
-    Write-Host "== [6/6] 严格断言双基线得分与四大财务铁律 100% 通过 ==" -ForegroundColor Cyan
+    Write-Host "== [6/6] 严格断言三轮在线迁移与双基线得分 100% 通过 ==" -ForegroundColor Cyan
     python tests/assert_smoke.py $TmpDir
     if ($LASTEXITCODE -ne 0) { throw "双基线产物断言失败" }
 
-    # 压测后再次复核隔离与代码哈希未受污染
+    # 压测后再次复核隔离与各轮快照哈希未受污染
     python tools/isolation_audit.py --runs-dir $RunsDir --blind-dir $BlindDir --blind-maps-dir $BlindMapsDir --draft-dir $DraftDir --strict
     if ($LASTEXITCODE -ne 0) { throw "压测后 isolation_audit 复核未通过" }
 
     Remove-Item -Recurse -Force $TmpDir
-    Write-Host "`nALL SMOKE & DUAL-BASELINE TESTS PASSED!" -ForegroundColor Green
+    Write-Host "`nALL XIAONUO-V2.0 3-ROUND SMOKE & DUAL-BASELINE TESTS PASSED!" -ForegroundColor Green
 }
 catch {
     Write-Host "`n[SMOKE FAILED] $_" -ForegroundColor Red

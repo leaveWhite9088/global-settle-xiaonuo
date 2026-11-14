@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""单元测试：B2 端到端时间重叠审计（timing_audit）与角色隔离防篡改审计（isolation_audit）。"""
+"""单元测试：B2 端到端时间重叠审计（timing_audit）与三轮快照/角色隔离防篡改审计（isolation_audit）。"""
 from __future__ import annotations
 
 from pathlib import Path
@@ -23,11 +23,23 @@ def _write_proto(runs_root: Path, name: str, model_id: str, t0: str, t1: str, en
     ws = rdir / "workspace"
     ws.mkdir(parents=True, exist_ok=True)
     (ws / "app.py").write_text("# clean\n", encoding="utf-8")
+    snap1 = rdir / "snapshots" / "round1"
+    snap1.mkdir(parents=True, exist_ok=True)
+    (snap1 / "app.py").write_text("# round1 snapshot\n", encoding="utf-8")
+    snap1_sha = start_run.compute_workspace_sha256(snap1)
     actual_sha = code_sha or start_run.compute_workspace_sha256(ws)
     proto = {
-        "schema_version": 1,
+        "schema_version": 2,
         "run_name": name,
         "model_id": model_id,
+        "current_round": 3,
+        "total_rounds": 3,
+        "round_snapshots": {
+            "round1": {
+                "round": 1,
+                "sha256": snap1_sha,
+            }
+        },
         "env_commit": env_commit,
         "code_sha256": actual_sha,
         "timing": {
@@ -44,7 +56,6 @@ class TestTimingAndIsolationAudit(unittest.TestCase):
         env_c = start_run.compute_env_commit(ROOT)
         with tempfile.TemporaryDirectory() as td:
             runs_dir = Path(td) / "runs"
-            # 同模型串行无重叠 + 另一模型并发（不应报错）
             _write_proto(runs_dir, "alpha-s1", "alpha", "2026-11-14T10:00:00+08:00", "2026-11-14T10:15:00+08:00", env_c)
             _write_proto(runs_dir, "alpha-s2", "alpha", "2026-11-14T10:16:00+08:00", "2026-11-14T10:30:00+08:00", env_c)
             _write_proto(runs_dir, "beta-s1", "beta", "2026-11-14T10:05:00+08:00", "2026-11-14T10:20:00+08:00", env_c)
@@ -52,13 +63,12 @@ class TestTimingAndIsolationAudit(unittest.TestCase):
             self.assertTrue(rep_ok["ok"])
             self.assertEqual(rep_ok["overlapRuns"], 0)
 
-            # 加入与 alpha-s1 时间重叠的同模型批次 alpha-s3
             _write_proto(runs_dir, "alpha-s3", "alpha", "2026-11-14T10:10:00+08:00", "2026-11-14T10:25:00+08:00", env_c)
             rep_bad = timing_audit.build_report(timing_audit.collect(runs_dir))
             self.assertFalse(rep_bad["ok"])
             self.assertGreaterEqual(rep_bad["overlapRuns"], 2)
 
-    def test_isolation_audit_catches_tamper_draft_and_blind_leak(self):
+    def test_isolation_audit_catches_snapshot_tamper_draft_and_blind_leak(self):
         env_c = start_run.compute_env_commit(ROOT)
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
@@ -85,14 +95,14 @@ class TestTimingAndIsolationAudit(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            # 干净状态应通过
             clean_rep = isolation_audit.audit_isolation(runs_dir, blind_dir, maps_dir, draft_dir)
             self.assertTrue(clean_rep["ok"], msg=str(clean_rep))
 
-            # 制造三类违规：1) draft 残留 2) 冻结点后偷改代码 3) 盲评包泄露模型名与客观分
+            # 制造四类违规：1) draft 残留 2) 冻结点后偷改终局代码 3) 偷改历史轮次快照 4) 盲评包泄露模型名与客观分
             draft_dir.mkdir(parents=True)
             (draft_dir / "scratch.txt").write_text("leftover", encoding="utf-8")
             (rdir / "workspace" / "app.py").write_text("# tampered after t1!\n", encoding="utf-8")
+            (rdir / "snapshots" / "round1" / "app.py").write_text("# tampered round1!\n", encoding="utf-8")
             (pack_dir / "leak.md").write_text("Model is SecretModel-s1 and total_objective_70 = 68", encoding="utf-8")
 
             dirty_rep = isolation_audit.audit_isolation(runs_dir, blind_dir, maps_dir, draft_dir)
@@ -100,6 +110,7 @@ class TestTimingAndIsolationAudit(unittest.TestCase):
             joined = "\n".join(dirty_rep["issues"])
             self.assertIn("draft/", joined)
             self.assertIn("code_sha256", joined)
+            self.assertIn("round1", joined)
             self.assertIn("泄露模型", joined)
             self.assertIn("total_objective_70", joined)
 

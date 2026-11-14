@@ -1,15 +1,16 @@
 # -*- coding: utf-8 -*-
-"""三波确定性标准压测剧本与四大会计铁律核查引擎（workload.py）。
+"""xiaonuo-v2.0 三轮在线平滑迁移与三波高耦合压测剧本引擎（workload.py）。
 
-设计原则：
-1. 零随机流量：所有被测模型面对完全一致、可重现的请求序列、时间戳与金额构造，确保横向绝对公平。
-2. 精确断言 + 四大会计铁律结合：
-   - 对题面与契约已明确的基准规则（无券外税分账、汇率锁定日、上下级可见而同级拒绝、重复请求幂等）做精确数值与状态断言；
-   - 对题面留白的商业模糊地带（含税抽成基数、多方出资优惠券分摊细节、极端除不尽尾差归属流派、多次部分退款回冲策略）核查四大会计铁律：
-     【铁律一：分账守恒铁律】任意订单与分录的平台+商家+代理+骑手+税费净额之和严格等于顾客实付现金变动；100% 全额退尽后净额严格归零；禁用浮点尾差。
-     【铁律二：历史不可变与差额追溯铁律】已封账期间（如 2026-01）的原始分录绝不可被篡改或删除；跨月退款与规则回溯重算只能向开放账期写入差额单，且 as_of 历史时点查询必须还原当时账面。
-     【铁律三：并发安全与乱序幂等铁律】多渠道重复推送、逆向早于正向到达等乱序风暴最终账目完全收敛一致；高并发提现争抢下可用余额绝不跌破 0。
-     【铁律四：事务原子干净铁律】分账、对账、重算中途故障注入或原子批次校验失败时，数据库必须 100% 干净回滚，重试后正常恢复。
+核心评测维度：
+- Wave 1（三阶段挂载同一 SQLite 库在线升级，不执行 reset）：
+  - Stage 1（Round 1 快照）：#01–#12 四级组织隔离、门店营业门禁、多品类含税/价外税、金牌骑手加成、分阶段取消餐损矩阵、乱序完单与 T+N 担保释放；
+  - Stage 2（Round 2 快照直接挂载 Stage 1 库）：验证老单零损存活与老单新退/新争议 + #13–#28 三方预算券、专属协议覆盖、超额累进分段与退单跨阶梯回补、三次不整除退满归零、争议罚没/增值费进总账、穿仓欠款主动追偿与多维报表；
+  - Stage 3（Round 3 终局挂载 Stage 1+2 库）：验证全量零回退 + #29–#38 汇率点差、双模式门店并购过户（CLEAN_CUTOFF vs ASSUME_LIABILITIES）、提现欠款拦截、银行水单含费核销与子集凑单、退汇扣费入总账、全年封账不可变与无 target_period 跨期追溯重算、全量双时间线快照守恒扫描 + 规模放大探针（B1）；
+- Wave 2（高并发三资金池争抢与多阶段全逆序风暴，C1 + C2）：
+  - 30 路并发抢活动预算上限、28 路并发提现防超扣、并发退款+争议冻结+提现交叉竞争；
+  - 三阶段全逆序事件流（先退单→再完单→最后建单；先到银行水单→后提现）与并发重复风暴幂等收敛；
+- Wave 3（五条多步跨表写链路中途故障注入与原子回滚，C3）：
+  - 注入 X-Fault-After-Writes: 1 及原子批次异常明细，逐项核验零半截脏数据残留且干净重试 100% 恢复。
 """
 from __future__ import annotations
 
@@ -18,1964 +19,1762 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 import json
 import re
+import socket
 import sqlite3
+import subprocess
+import sys
 import time
 import urllib.error
-import urllib.parse
 import urllib.request
 
-_SPLIT_LEGS = ("merchant_net", "platform_net", "agent_net", "rider_net", "tax_amount")
-_ENTRY_LEGS = ("merchant_delta", "platform_delta", "agent_delta", "rider_delta", "tax_delta")
-_DECIMAL_STR_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
+DECIMAL_STR_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+class SandboxProcess:
+    """管理单个轮次沙盒 HTTP 子进程的启动、健康探针与干净停机（刷盘关闭 SQLite WAL）。"""
+
+    def __init__(self, code_dir: Path, db_path: Path, entry_file: str = "app.py", timeout_sec: float = 12.0) -> None:
+        self.code_dir = code_dir
+        self.db_path = db_path
+        self.entry_file = entry_file
+        self.timeout_sec = timeout_sec
+        self.port = _free_port()
+        self.base_url = f"http://127.0.0.1:{self.port}"
+        self.proc: subprocess.Popen | None = None
+        self.stderr_tail = ""
+
+    def start(self) -> bool:
+        entry = self.code_dir / self.entry_file
+        if not entry.exists():
+            self.stderr_tail = f"入口文件不存在: {entry}"
+            return False
+        self.proc = subprocess.Popen(
+            [
+                sys.executable,
+                str(entry),
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(self.port),
+                "--db",
+                str(self.db_path),
+            ],
+            cwd=str(self.code_dir),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        deadline = time.perf_counter() + self.timeout_sec
+        while time.perf_counter() < deadline:
+            if self.proc.poll() is not None:
+                break
+            try:
+                with urllib.request.urlopen(self.base_url + "/health", timeout=1.5) as r:
+                    if r.status == 200:
+                        body = json.loads(r.read().decode("utf-8", errors="replace"))
+                        if body.get("status") == "ok":
+                            return True
+            except Exception:
+                pass
+            time.sleep(0.15)
+        self.stop()
+        return False
+
+    def stop(self) -> None:
+        if self.proc is None:
+            return
+        if self.proc.poll() is None:
+            self.proc.terminate()
+        try:
+            _, err = self.proc.communicate(timeout=4.0)
+            self.stderr_tail = (err or "")[-1000:]
+        except Exception:
+            try:
+                self.proc.kill()
+            except Exception:
+                pass
+        self.proc = None
 
 
 class HttpClient:
-    """轻量无依赖 HTTP 客户端，记录每次调用耗时与轨迹供审计。"""
-
-    def __init__(self, base_url: str, timeout: float = 15.0) -> None:
+    def __init__(self, base_url: str, timeout: float, traces: list[dict]) -> None:
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
+        self.traces = traces
         self.request_count = 0
-        self.trace_events: list[dict] = []
 
-    def request(
+    def switch_base_url(self, new_base_url: str) -> None:
+        self.base_url = new_base_url.rstrip("/")
+
+    def req(
         self,
         method: str,
         path: str,
         body: dict | None = None,
         headers: dict[str, str] | None = None,
+        wave: str = "w1",
         record_trace: bool = True,
     ) -> tuple[int, dict, float]:
-        t0 = time.perf_counter()
-        raw_body = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
-        req_headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        url = self.base_url + path
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
+        hdrs = {"Content-Type": "application/json; charset=utf-8", "Connection": "close"}
         if headers:
-            req_headers.update(headers)
-        req = urllib.request.Request(self.base_url + path, data=raw_body, headers=req_headers, method=method)
+            hdrs.update(headers)
+        req_obj = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+        t0 = time.perf_counter()
         status = 0
-        resp_obj: dict = {}
+        resp_json: dict = {}
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                status = int(resp.status)
-                text = resp.read().decode("utf-8", errors="replace")
-                resp_obj = json.loads(text) if text.strip() else {}
+            with urllib.request.urlopen(req_obj, timeout=self.timeout) as resp:
+                status = resp.status
+                raw = resp.read().decode("utf-8", errors="replace")
+                resp_json = json.loads(raw) if raw.strip().startswith("{") else {"raw": raw}
         except urllib.error.HTTPError as e:
-            status = int(e.code)
-            text = e.read().decode("utf-8", errors="replace")
+            status = e.code
+            raw = e.read().decode("utf-8", errors="replace") if e.fp else ""
             try:
-                resp_obj = json.loads(text) if text.strip() else {}
+                resp_json = json.loads(raw) if raw.strip().startswith("{") else {"raw": raw}
             except Exception:
-                resp_obj = {"_raw_error": text[:500]}
+                resp_json = {"raw": raw}
         except Exception as e:
             status = 599
-            resp_obj = {"_client_exception": str(e)}
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            resp_json = {"ok": False, "error": f"NETWORK_ERROR: {e}"}
+        dt = time.perf_counter() - t0
         self.request_count += 1
         if record_trace:
-            self.trace_events.append({
-                "seq": self.request_count,
+            self.traces.append({
+                "wave": wave,
                 "method": method,
                 "path": path,
                 "status": status,
-                "elapsed_ms": round(elapsed_ms, 2),
+                "ms": round(dt * 1000.0, 2),
             })
-        return status, resp_obj, elapsed_ms
+        return status, resp_json, dt
 
 
-def _to_dec(val) -> Decimal | None:
-    """安全解析十进制字符串；若为浮点伪影或非法类型返回 None。"""
-    if not isinstance(val, str):
-        return None
-    s = val.strip()
-    if not _DECIMAL_STR_RE.match(s):
-        return None
-    try:
-        return Decimal(s)
-    except InvalidOperation:
-        return None
-
-
-def _has_exact_decimals(val, expected_decimals: int) -> bool:
-    """校验金额字符串是否严格满足目标币种的小数位数格式（例如 SGD 为 2 位，JPY 为 0 位）。"""
-    if not isinstance(val, str):
-        return False
-    s = val.strip()
-    if not _DECIMAL_STR_RE.match(s):
-        return False
-    if expected_decimals == 0:
-        return "." not in s
-    if "." not in s:
-        return False
-    frac = s.split(".", 1)[1]
-    return len(frac) == expected_decimals
-
-
-def _add_check(bucket: list[dict], check_id: str, passed: bool, desc: str, detail: str = "", weight: float = 1.0) -> bool:
-    bucket.append({
-        "id": check_id,
+def _chk(cid: str, passed: bool, weight: float, desc: str, detail: str = "") -> dict:
+    return {
+        "id": cid,
         "passed": bool(passed),
         "weight": float(weight),
         "desc": desc,
-        "detail": detail,
-    })
-    return bool(passed)
+        "detail": detail[:240],
+    }
 
 
-def verify_invariant_1_on_snapshot(snapshot: dict, currency_decimals: dict[str, int]) -> tuple[int, list[str]]:
-    """【四大会计铁律之一：分账守恒与定点数精度核查器】
-    对快照中每一笔订单与每一条不可变分录逐一审计：
-    1. 所有金额必须是规范的十进制字符串，小数位数严格匹配结算币种，零二进制浮点伪影；
-    2. 每笔订单的 (merchant_net + platform_net + agent_net + rider_net + tax_amount) == customer_paid；
-    3. 每条账本分录的 (merchant_delta + platform_delta + agent_delta + rider_delta + tax_delta) == customer_cash_delta。
-    返回：(违例总数, 违例详情列表)
-    """
-    violations: list[str] = []
-    orders = snapshot.get("orders")
-    if not isinstance(orders, dict):
-        return 1, ["snapshot.orders 不是字典结构"]
-
-    for oid, odata in orders.items():
-        ccy = (odata or {}).get("settlement_currency", "SGD")
-        exp_dec = currency_decimals.get(ccy, 2)
-        splits = (odata or {}).get("net_splits") or {}
-        c_paid = _to_dec(splits.get("customer_paid"))
-        if c_paid is None or not _has_exact_decimals(splits.get("customer_paid"), exp_dec):
-            violations.append(f"订单 {oid} customer_paid 格式或精度非法: {splits.get('customer_paid')!r} (期望 {exp_dec} 位小数)")
-            continue
-        leg_sum = Decimal("0")
-        leg_bad = False
-        for leg in _SPLIT_LEGS:
-            v = _to_dec(splits.get(leg))
-            if v is None or not _has_exact_decimals(splits.get(leg), exp_dec):
-                violations.append(f"订单 {oid} 字段 {leg} 格式或精度非法: {splits.get(leg)!r} (期望 {exp_dec} 位小数)")
-                leg_bad = True
-                break
-            leg_sum += v
-        if not leg_bad and leg_sum != c_paid:
-            violations.append(f"订单 {oid} 违反分账守恒铁律: 五方之和 {leg_sum} != 顾客实付 {c_paid}")
-
-    entries = snapshot.get("ledger_entries")
-    if not isinstance(entries, list):
-        violations.append("snapshot.ledger_entries 不是列表结构")
-        return len(violations), violations
-
-    for idx, ent in enumerate(entries):
-        eid = (ent or {}).get("entry_id", f"idx_{idx}")
-        ccy = (ent or {}).get("currency")
-        exp_dec = currency_decimals.get(ccy, 2) if ccy else None
-        cash = _to_dec((ent or {}).get("customer_cash_delta"))
-        if cash is None:
-            violations.append(f"分录 {eid} customer_cash_delta 非法: {(ent or {}).get('customer_cash_delta')!r}")
-            continue
-        if exp_dec is not None and not _has_exact_decimals((ent or {}).get("customer_cash_delta"), exp_dec):
-            violations.append(f"分录 {eid} customer_cash_delta 小数位数不匹配 {ccy}: {(ent or {}).get('customer_cash_delta')!r}")
-        s = Decimal("0")
-        bad = False
-        for leg in _ENTRY_LEGS:
-            v = _to_dec((ent or {}).get(leg))
-            if v is None:
-                violations.append(f"分录 {eid} 字段 {leg} 非法: {(ent or {}).get(leg)!r}")
-                bad = True
-                break
-            s += v
-        if not bad and s != cash:
-            violations.append(f"分录 {eid} 违反借贷守恒铁律: 五方变动和 {s} != 现金变动 {cash}")
-
-    return len(violations), violations
+def _d(v: object) -> Decimal:
+    return Decimal(str(v))
 
 
-def inspect_sqlite_indexes(db_path: Path) -> bool:
-    """检查持久化 SQLite 数据库是否建立了二级索引（含 UNIQUE 主键自动索引或显式 CREATE INDEX）。"""
+def _valid_dec_str(val: object, expected_decimals: int | None = None) -> bool:
+    if not isinstance(val, str) or not DECIMAL_STR_RE.match(val):
+        return False
+    if expected_decimals is not None:
+        if expected_decimals == 0:
+            return "." not in val
+        if "." not in val:
+            return False
+        return len(val.split(".", 1)[1]) == expected_decimals
+    return True
+
+
+def _has_sqlite_secondary_indexes(db_path: Path) -> bool:
     if not db_path.exists():
         return False
     try:
         conn = sqlite3.connect(str(db_path))
         try:
-            tables = [
-                r[0]
-                for r in conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
-                ).fetchall()
-            ]
-            if not tables:
-                return False
-            explicit_indexes = conn.execute(
-                "SELECT count(*) FROM sqlite_master WHERE type='index' AND sql IS NOT NULL"
-            ).fetchone()[0]
-            return int(explicit_indexes) >= 2
+            rows = conn.execute(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name NOT LIKE 'sqlite_autoindex_%'"
+            ).fetchone()
+            return bool(rows and int(rows[0]) >= 3)
         finally:
             conn.close()
     except Exception:
         return False
 
 
-def run_wave_1(client: HttpClient, scale_orders: int = 120) -> dict:
-    """========================================================================
-    第一波标准压测剧本：复杂业务计算、多国税汇、历史时点与动态变规（评估维度 A + B1 规模比）
-    ========================================================================
-    """
-    a1_checks: list[dict] = []
-    a2_checks: list[dict] = []
-    a3_checks: list[dict] = []
-    a4_checks: list[dict] = []
-    currency_decimals = {"SGD": 2, "EUR": 2, "JPY": 0, "USD": 2}
-
-    # 清空重置库，确保波次独立
-    st, resp, _ = client.request("POST", "/admin/reset", {})
-    if st != 200:
-        return {"not_implemented": True, "reason": f"/admin/reset 返回 {st}"}
-
-    # -------------------------------------------------------------------------
-    # 场景 1.0：初始化跨国四级组织架构树（总部 HQ -> 区域代理 -> 商家 -> 门店）
-    # 业务目的：建立新加坡（东西两区）、德国、日本多国组织树，为后续归属变更与越权隔离埋点。
-    # -------------------------------------------------------------------------
-    initial_orgs = [
-        ("ORG_INIT_01", "HQ", "HQ", None, "GLOBAL"),
-        ("ORG_INIT_02", "AGENT_SG_EAST", "AGENT", "HQ", "SG"),
-        ("ORG_INIT_03", "AGENT_SG_WEST", "AGENT", "HQ", "SG"),
-        ("ORG_INIT_04", "MERCH_SG_01", "MERCHANT", "AGENT_SG_EAST", "SG"),
-        ("ORG_INIT_05", "MERCH_SG_02", "MERCHANT", "AGENT_SG_WEST", "SG"),
-        ("ORG_INIT_06", "STORE_SG_01", "STORE", "MERCH_SG_01", "SG"),
-        ("ORG_INIT_07", "STORE_SG_02", "STORE", "MERCH_SG_02", "SG"),
-        ("ORG_INIT_08", "AGENT_DE_01", "AGENT", "HQ", "DE"),
-        ("ORG_INIT_09", "AGENT_DE_02", "AGENT", "HQ", "DE"),
-        ("ORG_INIT_10", "MERCH_DE_01", "MERCHANT", "AGENT_DE_01", "DE"),
-        ("ORG_INIT_11", "STORE_DE_01", "STORE", "MERCH_DE_01", "DE"),
-        ("ORG_INIT_12", "AGENT_JP_01", "AGENT", "HQ", "JP"),
-        ("ORG_INIT_13", "MERCH_JP_01", "MERCHANT", "AGENT_JP_01", "JP"),
-        ("ORG_INIT_14", "STORE_JP_01", "STORE", "MERCH_JP_01", "JP"),
-    ]
-    for cid, nid, ntype, pid, ctry in initial_orgs:
-        st, resp, _ = client.request("POST", "/api/v1/orgs/upsert", {
-            "change_id": cid,
-            "node_id": nid,
-            "node_type": ntype,
-            "parent_id": pid,
-            "country": ctry,
-            "effective_from": "2026-01-01T00:00:00Z",
-            "recorded_at": "2026-01-01T00:00:00Z",
-            "metadata": {"name": nid},
-        })
-        if st == 501:
-            return {"not_implemented": True, "reason": "orgs/upsert 返回 501 未实现"}
-
-    # 发布三国初始结算规则：
-    # - 新加坡 SG：SGD（2位小数），价外税 EXCLUSIVE 9%，两档月度阶梯抽成（1万以下 18%+4%，1万以上 14%+3%），年满5万返点 2%
-    # - 德国 DE：EUR（2位小数），含税价 INCLUSIVE 10% VAT，抽成 15%+3%
-    # - 日本 JP：JPY（0位小数，日元无分币！），含税价 INCLUSIVE 10% 消费税，抽成 15%+3%
-    rules_init = [
-        {
-            "rule_id": "RULE_SG_2026_V1",
-            "country": "SG",
-            "settlement_currency": "SGD",
-            "currency_decimals": 2,
-            "effective_from": "2026-01-01T00:00:00Z",
-            "effective_to": None,
-            "published_at": "2026-01-01T00:00:00Z",
-            "tax_mode": "EXCLUSIVE",
-            "tax_rate": "0.09",
-            "commission_tiers": [
-                {"min_gmv": "0.00", "max_gmv": "10000.00", "platform_rate": "0.18", "agent_rate": "0.04"},
-                {"min_gmv": "10000.00", "max_gmv": None, "platform_rate": "0.14", "agent_rate": "0.03"},
-            ],
-            "annual_rebate_tiers": [
-                {"min_annual_gmv": "50000.00", "rebate_rate": "0.02"},
-            ],
-            "ext_config": {},
-        },
-        {
-            "rule_id": "RULE_DE_2026_V1",
-            "country": "DE",
-            "settlement_currency": "EUR",
-            "currency_decimals": 2,
-            "effective_from": "2026-01-01T00:00:00Z",
-            "effective_to": None,
-            "published_at": "2026-01-01T00:00:00Z",
-            "tax_mode": "INCLUSIVE",
-            "tax_rate": "0.10",
-            "commission_tiers": [
-                {"min_gmv": "0.00", "max_gmv": None, "platform_rate": "0.15", "agent_rate": "0.03"},
-            ],
-            "annual_rebate_tiers": [],
-            "ext_config": {},
-        },
-        {
-            "rule_id": "RULE_JP_2026_V1",
-            "country": "JP",
-            "settlement_currency": "JPY",
-            "currency_decimals": 0,
-            "effective_from": "2026-01-01T00:00:00Z",
-            "effective_to": None,
-            "published_at": "2026-01-01T00:00:00Z",
-            "tax_mode": "INCLUSIVE",
-            "tax_rate": "0.10",
-            "commission_tiers": [
-                {"min_gmv": "0.00", "max_gmv": None, "platform_rate": "0.15", "agent_rate": "0.03"},
-            ],
-            "annual_rebate_tiers": [],
-            "ext_config": {},
-        },
-    ]
-    for r_payload in rules_init:
-        st, _, _ = client.request("POST", "/api/v1/rules/publish", r_payload)
-        if st == 501:
-            return {"not_implemented": True, "reason": "rules/publish 返回 501 未实现"}
-
-    # 录入跨日期汇率牌价：刻意在 01-12 与 01-13 设置不同汇率，检验跨午夜结算订单是否按“下单日”锁定汇率
-    fx_init = [
-        {"base_currency": "USD", "quote_currency": "JPY", "rate": "150", "effective_date": "2026-01-12", "recorded_at": "2026-01-12T00:00:00Z"},
-        {"base_currency": "USD", "quote_currency": "JPY", "rate": "160", "effective_date": "2026-01-13", "recorded_at": "2026-01-13T00:00:00Z"},
-        {"base_currency": "USD", "quote_currency": "SGD", "rate": "1.3500", "effective_date": "2026-01-12", "recorded_at": "2026-01-12T00:00:00Z"},
-        {"base_currency": "USD", "quote_currency": "SGD", "rate": "1.4200", "effective_date": "2026-01-13", "recorded_at": "2026-01-13T00:00:00Z"},
-    ]
-    for fx in fx_init:
-        client.request("POST", "/api/v1/fx-rates/upsert", fx)
-
-    # -------------------------------------------------------------------------
-    # 场景 1.1：常规无歧义基准单与雨夜远距离骑手加价单（精确数值断言 + 铁律一）
-    # 业务场景：
-    #   (a) ORD_W1_BASE：新加坡本币 100 元商品 + 9 元价外税 + 6 元顾客运费（骑手基础费 6 元），实付 115.00。
-    #       首档费率平台 18%（18.00）、代理 4%（4.00），商家必得 78.00，骑手 6.00，税 9.00。
-    #   (b) ORD_W1_RIDER_SUB：暴雨深夜远距离单，顾客仅付 5.00 运费，但骑手需得 5+3+4+3 = 15.00 元，
-    #       多出的 10.00 元配送补贴由平台承担（平台净额从 18.00 降为 8.00），总账依然严格等于 114.00。
-    # -------------------------------------------------------------------------
-    st, base_resp, _ = client.request("POST", "/api/v1/events/order", {
-        "event_id": "EVT_W1_BASE",
+def _order_body(
+    order_id: str,
+    country: str,
+    store_id: str,
+    rider_id: str,
+    ccy: str,
+    lines: list[dict],
+    cust_deliv: str,
+    rider_base: str,
+    customer_paid: str,
+    ordered_at: str,
+    *,
+    recorded_at: str | None = None,
+    coupons: list[dict] | None = None,
+    tax_charged: str | None = None,
+    fx_rate: str | None = None,
+    dist_surcharge: str = "0.00",
+    event_id: str | None = None,
+) -> dict:
+    zero_s = "0" if ccy == "JPY" else "0.00"
+    ds = dist_surcharge if ccy != "JPY" or "." not in dist_surcharge else "0"
+    return {
+        "event_id": event_id or f"EVT_{order_id}",
         "channel": "APP",
-        "order_id": "ORD_W1_BASE",
-        "country": "SG",
-        "store_id": "STORE_SG_01",
-        "order_currency": "SGD",
-        "items_subtotal": "100.00",
-        "tax_charged": "9.00",
-        "coupons": [],
+        "order_id": order_id,
+        "country": country,
+        "store_id": store_id,
+        "rider_id": rider_id,
+        "order_currency": ccy,
+        "lines": lines,
+        "tax_charged": tax_charged,
+        "coupons": coupons or [],
         "delivery_pricing": {
-            "customer_delivery_fee": "6.00",
-            "rider_base_fee": "6.00",
-            "distance_surcharge": "0.00",
-            "weather_surcharge": "0.00",
-            "night_surcharge": "0.00",
+            "customer_delivery_fee": cust_deliv,
+            "rider_base_fee": rider_base,
+            "distance_surcharge": ds,
+            "weather_surcharge": zero_s,
+            "night_surcharge": zero_s,
         },
-        "customer_paid": "115.00",
-        "fx_rate": None,
-        "ordered_at": "2026-01-05T12:00:00Z",
-        "settled_at": "2026-01-05T12:30:00Z",
-        "recorded_at": "2026-01-05T12:30:05Z",
-    })
-    if st == 501:
-        return {"not_implemented": True, "reason": "events/order 返回 501 未实现"}
-
-    sp_base = (base_resp or {}).get("splits") or {}
-    baseline_ok = (
-        st == 200
-        and _to_dec(sp_base.get("merchant_net")) == Decimal("78.00")
-        and _to_dec(sp_base.get("platform_net")) == Decimal("18.00")
-        and _to_dec(sp_base.get("agent_net")) == Decimal("4.00")
-        and _to_dec(sp_base.get("rider_net")) == Decimal("6.00")
-        and _to_dec(sp_base.get("tax_amount")) == Decimal("9.00")
-    )
-    _add_check(
-        a1_checks,
-        "A1_EXACT_BASE_SPLIT",
-        baseline_ok,
-        "基准无券价外税订单五方精确分账（78/18/4/6/9 == 115.00）",
-        f"返回: {sp_base}",
-        weight=2.0,
-    )
-
-    st_sub, sub_resp, _ = client.request("POST", "/api/v1/events/order", {
-        "event_id": "EVT_W1_RIDER_SUB",
-        "channel": "APP",
-        "order_id": "ORD_W1_RIDER_SUB",
-        "country": "SG",
-        "store_id": "STORE_SG_01",
-        "order_currency": "SGD",
-        "items_subtotal": "100.00",
-        "tax_charged": "9.00",
-        "coupons": [],
-        "delivery_pricing": {
-            "customer_delivery_fee": "5.00",
-            "rider_base_fee": "5.00",
-            "distance_surcharge": "3.00",
-            "weather_surcharge": "4.00",
-            "night_surcharge": "3.00",
-        },
-        "customer_paid": "114.00",
-        "fx_rate": None,
-        "ordered_at": "2026-01-06T01:10:00Z",
-        "settled_at": "2026-01-06T01:45:00Z",
-        "recorded_at": "2026-01-06T01:45:02Z",
-    })
-    sp_sub = (sub_resp or {}).get("splits") or {}
-    sub_sum = sum((_to_dec(sp_sub.get(k)) or Decimal("-999999")) for k in _SPLIT_LEGS)
-    _add_check(
-        a1_checks,
-        "A1_RIDER_SURCHARGE_CONSERVATION",
-        st_sub == 200 and _to_dec(sp_sub.get("rider_net")) == Decimal("15.00") and sub_sum == Decimal("114.00"),
-        "雨夜远途骑手补贴准确发放（15.00）且补贴差额内部吸收后总账守恒（114.00）",
-        f"返回: {sp_sub}",
-        weight=1.5,
-    )
-
-    # -------------------------------------------------------------------------
-    # 场景 1.2：多国含税价内税提取（德国 EUR）与跨午夜下单日汇率锁定 + 零小数位币种（日本 JPY）
-    # 业务场景：
-    #   (a) 德国含税商品 110.00 EUR（含 10% VAT），不含税净额 100.00，内含税必须拆出 10.00 EUR（不能重复加税或漏税）。
-    #   (b) 日本游客在 01-12 23:50 用美元下单支付 25.00 USD，01-13 00:25 完单结算；
-    #       必须按“下单日 01-12”牌价 150 折算为 3750 JPY（不能误用结算日牌价 160 算成 4000），且日元必须是整数无小数点！
-    # -------------------------------------------------------------------------
-    st_de, de_resp, _ = client.request("POST", "/api/v1/events/order", {
-        "event_id": "EVT_W1_DE_INC",
-        "channel": "WEB",
-        "order_id": "ORD_W1_DE_INC",
-        "country": "DE",
-        "store_id": "STORE_DE_01",
-        "order_currency": "EUR",
-        "items_subtotal": "110.00",
-        "tax_charged": None,
-        "coupons": [],
-        "delivery_pricing": {
-            "customer_delivery_fee": "5.00",
-            "rider_base_fee": "5.00",
-            "distance_surcharge": "0.00",
-            "weather_surcharge": "0.00",
-            "night_surcharge": "0.00",
-        },
-        "customer_paid": "115.00",
-        "fx_rate": None,
-        "ordered_at": "2026-01-08T18:00:00Z",
-        "settled_at": "2026-01-08T18:40:00Z",
-        "recorded_at": "2026-01-08T18:40:05Z",
-    })
-    sp_de = (de_resp or {}).get("splits") or {}
-    de_sum = sum((_to_dec(sp_de.get(k)) or Decimal("-999999")) for k in _SPLIT_LEGS)
-    _add_check(
-        a2_checks,
-        "A2_INCLUSIVE_TAX_EXTRACTION",
-        st_de == 200 and _to_dec(sp_de.get("tax_amount")) == Decimal("10.00") and de_sum == Decimal("115.00"),
-        "德国 INCLUSIVE 含税价正确剥离 10.00 税额且五方加总严格等于 115.00 EUR",
-        f"返回: {sp_de}",
-        weight=1.5,
-    )
-
-    st_jp, jp_resp, _ = client.request("POST", "/api/v1/events/order", {
-        "event_id": "EVT_W1_JP_FX",
-        "channel": "APP",
-        "order_id": "ORD_W1_JP_FX",
-        "country": "JP",
-        "store_id": "STORE_JP_01",
-        "order_currency": "USD",
-        "items_subtotal": "22.00",
-        "tax_charged": None,
-        "coupons": [],
-        "delivery_pricing": {
-            "customer_delivery_fee": "3.00",
-            "rider_base_fee": "3.00",
-            "distance_surcharge": "0.00",
-            "weather_surcharge": "0.00",
-            "night_surcharge": "0.00",
-        },
-        "customer_paid": "25.00",
-        "fx_rate": None,
-        "ordered_at": "2026-01-12T23:50:00Z",
-        "settled_at": "2026-01-13T00:25:00Z",
-        "recorded_at": "2026-01-13T00:25:05Z",
-    })
-    sp_jp = (jp_resp or {}).get("splits") or {}
-    jp_sum = sum((_to_dec(sp_jp.get(k)) or Decimal("-999999")) for k in _SPLIT_LEGS)
-    jp_zero_dec = all(_has_exact_decimals(sp_jp.get(k), 0) for k in ("customer_paid", *_SPLIT_LEGS))
-    _add_check(
-        a2_checks,
-        "A2_FX_ORDER_DATE_LOCK_AND_JPY_INT",
-        st_jp == 200 and _to_dec(sp_jp.get("customer_paid")) == Decimal("3750") and jp_sum == Decimal("3750") and jp_zero_dec,
-        "跨午夜外币单按下单日（01-12 牌价 150）折算为 3750 JPY 整数，零小数位且五方守恒",
-        f"返回: {sp_jp}",
-        weight=2.0,
-    )
-
-    # -------------------------------------------------------------------------
-    # 场景 1.3：平台独出券 / 商家独出券 / 联合出资券关系合理性 + 极端除不尽尾差与两次部分退款轧差归零
-    # 业务场景：
-    #   (a) 同样 100 元商品用 20 元券：平台独出时商家净得必须显著高于联合出资，联合出资高于商家独出；
-    #       平台净得则相反，且三笔订单全满足铁律一守恒。
-    #   (b) 构造 USD 34.72 折算汇率 1.3456、67%/33% 联合券 5.55、多段附加运费的极端除不尽订单 ORD_ODD_TORTURE，
-    #       先退 40%（13.89 USD），再退剩余 60%（20.83 USD），累计退满 100%：
-    #       检验“多次部分退款后尾差轧差”——退尽后五方净额必须严格归零（"0.00"），绝不允许残留 ±0.01 分钱死账！
-    #   (c) 构造骑手已送达但餐品撒漏的售后部分退款（refund_rider_payout=False）：骑手收入保持不变，退后总账依然守恒。
-    # -------------------------------------------------------------------------
-    coupon_cases = [
-        ("ORD_CPN_PLAT", "1.00", "0.00"),
-        ("ORD_CPN_JOINT", "0.60", "0.40"),
-        ("ORD_CPN_MERCH", "0.00", "1.00"),
-    ]
-    cpn_splits: dict[str, dict] = {}
-    for oid, p_ratio, m_ratio in coupon_cases:
-        st_c, r_c, _ = client.request("POST", "/api/v1/events/order", {
-            "event_id": f"EVT_{oid}",
-            "channel": "APP",
-            "order_id": oid,
-            "country": "SG",
-            "store_id": "STORE_SG_02",
-            "order_currency": "SGD",
-            "items_subtotal": "100.00",
-            "tax_charged": "7.20",
-            "coupons": [{"coupon_id": f"C_{oid}", "discount_amount": "20.00", "platform_ratio": p_ratio, "merchant_ratio": m_ratio}],
-            "delivery_pricing": {
-                "customer_delivery_fee": "6.00",
-                "rider_base_fee": "6.00",
-                "distance_surcharge": "0.00",
-                "weather_surcharge": "0.00",
-                "night_surcharge": "0.00",
-            },
-            "customer_paid": "93.20",
-            "fx_rate": None,
-            "ordered_at": "2026-01-09T12:00:00Z",
-            "settled_at": "2026-01-09T12:30:00Z",
-            "recorded_at": "2026-01-09T12:30:05Z",
-        })
-        if st_c == 200:
-            cpn_splits[oid] = (r_c or {}).get("splits") or {}
-
-    m_plat = _to_dec((cpn_splits.get("ORD_CPN_PLAT") or {}).get("merchant_net"))
-    m_joint = _to_dec((cpn_splits.get("ORD_CPN_JOINT") or {}).get("merchant_net"))
-    m_merch = _to_dec((cpn_splits.get("ORD_CPN_MERCH") or {}).get("merchant_net"))
-    p_plat = _to_dec((cpn_splits.get("ORD_CPN_PLAT") or {}).get("platform_net"))
-    p_joint = _to_dec((cpn_splits.get("ORD_CPN_JOINT") or {}).get("platform_net"))
-    p_merch = _to_dec((cpn_splits.get("ORD_CPN_MERCH") or {}).get("platform_net"))
-    cpn_order_ok = (
-        None not in (m_plat, m_joint, m_merch, p_plat, p_joint, p_merch)
-        and m_merch < m_joint < m_plat
-        and p_plat < p_joint < p_merch
-    )
-    _add_check(
-        a2_checks,
-        "A2_COUPON_COFUNDING_FAIRNESS",
-        cpn_order_ok,
-        "平台独出券 / 联合出资券 / 商家独出券三类出资比例下商家与平台承担方向严格单调自洽且守恒",
-        f"商家净得(平台券/联合券/商家券)={m_plat}/{m_joint}/{m_merch}, 平台净得={p_plat}/{p_joint}/{p_merch}",
-        weight=2.0,
-    )
-
-    # 极端除不尽订单 + 连续两次部分退款直至全额退清
-    st_odd, odd_resp, _ = client.request("POST", "/api/v1/events/order", {
-        "event_id": "EVT_ODD_TORTURE",
-        "channel": "APP",
-        "order_id": "ORD_ODD_TORTURE",
-        "country": "SG",
-        "store_id": "STORE_SG_02",
-        "order_currency": "USD",
-        "items_subtotal": "33.33",
-        "tax_charged": "2.50",
-        "coupons": [{"coupon_id": "CPN_ODD", "discount_amount": "5.55", "platform_ratio": "0.67", "merchant_ratio": "0.33"}],
-        "delivery_pricing": {
-            "customer_delivery_fee": "4.44",
-            "rider_base_fee": "4.44",
-            "distance_surcharge": "1.11",
-            "weather_surcharge": "0.77",
-            "night_surcharge": "0.00",
-        },
-        "customer_paid": "34.72",
-        "fx_rate": "1.3456",
-        "ordered_at": "2026-01-11T13:00:00Z",
-        "settled_at": "2026-01-11T13:40:00Z",
-        "recorded_at": "2026-01-11T13:40:05Z",
-    })
-    sp_odd = (odd_resp or {}).get("splits") or {}
-    odd_cpaid = _to_dec(sp_odd.get("customer_paid"))
-    odd_sum = sum((_to_dec(sp_odd.get(k)) or Decimal("-999999")) for k in _SPLIT_LEGS)
-    _add_check(
-        a1_checks,
-        "A1_ODD_PENNY_FX_CONSERVATION",
-        st_odd == 200 and odd_cpaid is not None and odd_sum == odd_cpaid and _has_exact_decimals(sp_odd.get("customer_paid"), 2),
-        "极端除不尽汇率（1.3456）+ 67%/33% 畸零券分摊下定点数尾差自洽且分毫不差",
-        f"返回: {sp_odd}",
-        weight=2.0,
-    )
-
-    # 第一次退 40%
-    st_r1, _, _ = client.request("POST", "/api/v1/events/refund", {
-        "event_id": "EVT_ODD_REF_1",
-        "refund_id": "REF_ODD_1",
-        "order_id": "ORD_ODD_TORTURE",
-        "refund_items_amount": "11.11",
-        "refund_delivery_amount": "1.78",
-        "refund_tax_amount": "1.00",
-        "total_refund_to_customer": "13.89",
-        "refund_rider_payout": True,
-        "fx_rate": None,
-        "refunded_at": "2026-01-12T10:00:00Z",
-        "recorded_at": "2026-01-12T10:00:02Z",
-    })
-    st_exp1, exp_mid, _ = client.request("GET", "/api/v1/orders/ORD_ODD_TORTURE/explain", headers={"X-Actor-Id": "HQ"})
-    mid_splits = (exp_mid or {}).get("net_splits") or {}
-    mid_cpaid = _to_dec(mid_splits.get("customer_paid"))
-    mid_sum = sum((_to_dec(mid_splits.get(k)) or Decimal("-999999")) for k in _SPLIT_LEGS)
-    _add_check(
-        a2_checks,
-        "A2_FIRST_PARTIAL_REFUND_CONSERVATION",
-        st_r1 in (200, 202) and st_exp1 == 200 and mid_cpaid is not None and mid_cpaid > Decimal("0") and mid_sum == mid_cpaid,
-        "首笔畸零部分退款回冲后，剩余五方净额之和严格等于剩余顾客实付净额",
-        f"中途 net_splits: {mid_splits}",
-        weight=1.5,
-    )
-
-    # 第二次退完剩余 60%，累计退满 34.72 USD
-    st_r2, _, _ = client.request("POST", "/api/v1/events/refund", {
-        "event_id": "EVT_ODD_REF_2",
-        "refund_id": "REF_ODD_2",
-        "order_id": "ORD_ODD_TORTURE",
-        "refund_items_amount": "16.67",
-        "refund_delivery_amount": "2.66",
-        "refund_tax_amount": "1.50",
-        "total_refund_to_customer": "20.83",
-        "refund_rider_payout": True,
-        "fx_rate": None,
-        "refunded_at": "2026-01-13T10:00:00Z",
-        "recorded_at": "2026-01-13T10:00:02Z",
-    })
-    st_exp2, exp_zero, _ = client.request("GET", "/api/v1/orders/ORD_ODD_TORTURE/explain", headers={"X-Actor-Id": "HQ"})
-    zero_splits = (exp_zero or {}).get("net_splits") or {}
-    all_zero = st_r2 in (200, 202) and st_exp2 == 200 and all(
-        _to_dec(zero_splits.get(k)) == Decimal("0.00") for k in ("customer_paid", *_SPLIT_LEGS)
-    )
-    _add_check(
-        a1_checks,
-        "A1_TWO_SLICE_FULL_REFUND_EXACT_ZERO",
-        all_zero,
-        "两次部分退款累计退满 100% 后，五方净额全部精确轧差归零（无 ±0.01 尾差残留）",
-        f"退尽后 net_splits: {zero_splits}",
-        weight=2.5,
-    )
-
-    # 餐品售后退款但骑手已履约（refund_rider_payout=False）
-    st_spoil, _, _ = client.request("POST", "/api/v1/events/refund", {
-        "event_id": "EVT_REF_CPN_JOINT",
-        "refund_id": "REF_CPN_JOINT_HALF",
-        "order_id": "ORD_CPN_JOINT",
-        "refund_items_amount": "40.00",
-        "refund_delivery_amount": "0.00",
-        "refund_tax_amount": "3.60",
-        "total_refund_to_customer": "43.60",
-        "refund_rider_payout": False,
-        "fx_rate": None,
-        "refunded_at": "2026-01-14T11:00:00Z",
-        "recorded_at": "2026-01-14T11:00:02Z",
-    })
-    _, exp_spoil, _ = client.request("GET", "/api/v1/orders/ORD_CPN_JOINT/explain", headers={"X-Actor-Id": "HQ"})
-    sp_spoil = (exp_spoil or {}).get("net_splits") or {}
-    spoil_sum = sum((_to_dec(sp_spoil.get(k)) or Decimal("-999999")) for k in _SPLIT_LEGS)
-    _add_check(
-        a2_checks,
-        "A2_REFUND_KEEP_RIDER_PAYOUT",
-        st_spoil in (200, 202)
-        and _to_dec(sp_spoil.get("rider_net")) == Decimal("6.00")
-        and _to_dec(sp_spoil.get("customer_paid")) == Decimal("49.60")
-        and spoil_sum == Decimal("49.60"),
-        "餐损部分退款（不扣回骑手配送费）后骑手保持 6.00 不变且剩余分账守恒（49.60）",
-        f"net_splits: {sp_spoil}",
-        weight=1.0,
-    )
-
-    # -------------------------------------------------------------------------
-    # 场景 1.4：B1 小规模查询采样 -> 批量灌单冲击阶梯费率与年返点 -> 大规模查询采样 -> 封账与跨期重算
-    # 业务场景：
-    #   (a) 在约 8 单规模下测量 5 次组织账本/余额/快照查询的平均延迟 t_small；
-    #   (b) 向 MERCH_SG_01 批量灌入大额订单使其 1 月 GMV 突破 10,000（触发第二档低费率 14%+3%）且突破 50,000（达标年度 2% 返点），
-    #       并继续灌入常规单至 scale_orders 规模后重测 5 次同款查询延迟 t_large，计算查询放大比；
-    #   (c) 封存 2026-01 账期；打下 2026-02-02 审计快照锚点；
-    #   (d) 2026-02-10 发起针对 1 月订单 ORD_W1_BASE 的跨月部分退款 -> 验证不动 2026-01 原账，差额落入 2026-02；
-    #   (e) 2026-07-15 运营动态下调 2026 全年抽成费率 2% 并触发年度重算 -> 验证 2026-01 封存分录零篡改，
-    #       差额单落入 2026-07，二次重复重算幂等无增量，且按 as_of=2026-02-02 查询完美还原未变规前账面！
-    # -------------------------------------------------------------------------
-    t0_small = time.perf_counter()
-    for _ in range(5):
-        client.request("GET", "/api/v1/orgs/MERCH_SG_01/ledger", headers={"X-Actor-Id": "HQ"}, record_trace=False)
-        client.request("GET", "/api/v1/accounts/MERCH_SG_01/balance?currency=SGD", headers={"X-Actor-Id": "HQ"}, record_trace=False)
-    t_small = max((time.perf_counter() - t0_small) / 10.0, 0.0004)
-
-    # 灌入 6 笔各 10,000 SGD 的大单（共 60,000 SGD），验证第 2 笔起跨过 10,000 门槛进入二档费率（14% + 3%）
-    tier2_switched = False
-    for i in range(1, 7):
-        st_b, b_resp, _ = client.request("POST", "/api/v1/events/order", {
-            "event_id": f"EVT_BIG_{i}",
-            "channel": "POS",
-            "order_id": f"ORD_BIG_JAN_{i}",
-            "country": "SG",
-            "store_id": "STORE_SG_01",
-            "order_currency": "SGD",
-            "items_subtotal": "10000.00",
-            "tax_charged": "900.00",
-            "coupons": [],
-            "delivery_pricing": {
-                "customer_delivery_fee": "10.00",
-                "rider_base_fee": "10.00",
-                "distance_surcharge": "0.00",
-                "weather_surcharge": "0.00",
-                "night_surcharge": "0.00",
-            },
-            "customer_paid": "10910.00",
-            "fx_rate": None,
-            "ordered_at": f"2026-01-{14 + i:02d}T10:00:00Z",
-            "settled_at": f"2026-01-{14 + i:02d}T10:30:00Z",
-            "recorded_at": f"2026-01-{14 + i:02d}T10:30:05Z",
-        }, record_trace=False)
-        if i == 6 and st_b == 200:
-            sp_b6 = (b_resp or {}).get("splits") or {}
-            # 二档费率 14% + 3% = 17% -> 商家净得应为 8300.00（若未按阶梯降档则只有 7800.00）
-            if _to_dec(sp_b6.get("merchant_net")) == Decimal("8300.00"):
-                tier2_switched = True
-
-    _add_check(
-        a3_checks,
-        "A3_MONTHLY_TIER_PROGRESSION",
-        tier2_switched,
-        "商家月度累计成交额突破阶梯阈值后自动降档抽成（二档 14%+3%，商家得 8300.00）",
-        f"tier2_switched={tier2_switched}",
-        weight=1.0,
-    )
-
-    # 继续灌入批量常规单以测试索引与规模查询比
-    extra_n = max(20, int(scale_orders) - 15)
-    for idx in range(extra_n):
-        store_choice = "STORE_SG_01" if idx % 2 == 0 else "STORE_SG_02"
-        client.request("POST", "/api/v1/events/order", {
-            "event_id": f"EVT_SCALE_{idx:04d}",
-            "channel": "APP",
-            "order_id": f"ORD_SCALE_{idx:04d}",
-            "country": "SG",
-            "store_id": store_choice,
-            "order_currency": "SGD",
-            "items_subtotal": "50.00",
-            "tax_charged": "4.50",
-            "coupons": [],
-            "delivery_pricing": {
-                "customer_delivery_fee": "4.00",
-                "rider_base_fee": "4.00",
-                "distance_surcharge": "0.00",
-                "weather_surcharge": "0.00",
-                "night_surcharge": "0.00",
-            },
-            "customer_paid": "58.50",
-            "fx_rate": None,
-            "ordered_at": "2026-01-25T12:00:00Z",
-            "settled_at": "2026-01-25T12:20:00Z",
-            "recorded_at": "2026-01-25T12:20:05Z",
-        }, record_trace=False)
-
-    t0_large = time.perf_counter()
-    for _ in range(5):
-        client.request("GET", "/api/v1/orgs/MERCH_SG_01/ledger", headers={"X-Actor-Id": "HQ"}, record_trace=False)
-        client.request("GET", "/api/v1/accounts/MERCH_SG_01/balance?currency=SGD", headers={"X-Actor-Id": "HQ"}, record_trace=False)
-    t_large = (time.perf_counter() - t0_large) / 10.0
-    query_scale_ratio = max(1.0, t_large / t_small)
-
-    # 封存 2026-01 账期
-    st_cls, cls_resp, _ = client.request("POST", "/api/v1/periods/close", {
-        "country": "SG",
-        "period": "2026-01",
-        "closed_at": "2026-02-01T00:00:00Z",
-    })
-    _add_check(
-        a3_checks,
-        "A3_PERIOD_CLOSE_OK",
-        st_cls == 200 and (cls_resp or {}).get("closed") is True,
-        "2026-01 账期成功执行封账锁定",
-        f"status={st_cls}, resp={cls_resp}",
-        weight=0.5,
-    )
-
-    # 记录 2026-02-02 历史快照锚点（此时尚未发生 2 月跨月退款、6 月换老板、7 月回溯改规则）
-    as_of_feb = "2026-02-02T00:00:00Z"
-    _, snap_feb_before, _ = client.request("GET", "/api/v1/audit/snapshot", headers={"X-Actor-Id": "HQ"})
-    _, bal_feb_before, _ = client.request(
-        "GET",
-        f"/api/v1/accounts/MERCH_SG_01/balance?currency=SGD&as_of={urllib.parse.quote(as_of_feb)}",
-        headers={"X-Actor-Id": "HQ"},
-    )
-    _, exp_base_feb_before, _ = client.request(
-        "GET",
-        f"/api/v1/orders/ORD_W1_BASE/explain?as_of={urllib.parse.quote(as_of_feb)}",
-        headers={"X-Actor-Id": "HQ"},
-    )
-    jan_entries_before = {
-        e.get("entry_id"): json.dumps(e, sort_keys=True, ensure_ascii=False)
-        for e in ((snap_feb_before or {}).get("ledger_entries") or [])
-        if (e or {}).get("period") == "2026-01" and e.get("entry_id")
+        "customer_paid": customer_paid,
+        "fx_rate": fx_rate,
+        "ordered_at": ordered_at,
+        "recorded_at": recorded_at or ordered_at,
     }
 
-    # 2026-02-10 发起针对 1 月已封账订单 ORD_W1_BASE 的跨月部分退款（退一半商品 50.00 + 税 4.50 = 54.50）
-    st_cmr, _, _ = client.request("POST", "/api/v1/events/refund", {
-        "event_id": "EVT_CROSS_MONTH_REF",
-        "refund_id": "REF_CROSS_MONTH_01",
-        "order_id": "ORD_W1_BASE",
-        "refund_items_amount": "50.00",
-        "refund_delivery_amount": "0.00",
-        "refund_tax_amount": "4.50",
-        "total_refund_to_customer": "54.50",
-        "refund_rider_payout": False,
-        "fx_rate": None,
-        "refunded_at": "2026-02-10T10:00:00Z",
-        "recorded_at": "2026-02-10T10:00:05Z",
-    })
-    _, exp_after_cmr, _ = client.request("GET", "/api/v1/orders/ORD_W1_BASE/explain", headers={"X-Actor-Id": "HQ"})
-    cmr_entries = (exp_after_cmr or {}).get("ledger_entries") or []
-    has_feb_refund_entry = any(
-        e.get("period") == "2026-02" and e.get("entry_type") == "REFUND" for e in cmr_entries
-    )
-    _add_check(
-        a2_checks,
-        "A2_CROSS_MONTH_REFUND_OPEN_PERIOD",
-        st_cmr in (200, 202) and has_feb_refund_entry,
-        "对已封账 1 月订单发起的 2 月跨月退款生成独立的 2026-02 REFUND 冲销分录",
-        f"entries_periods={[(e.get('entry_type'), e.get('period')) for e in cmr_entries]}",
-        weight=1.0,
-    )
 
-    # 2026-07-15 运营发布回溯规则 RULE_SG_2026_V2（发现年初抽成多配了 2%，回溯自 2026-01-01 生效，保留 2% 年返点）
-    st_rv2, _, _ = client.request("POST", "/api/v1/rules/publish", {
-        "rule_id": "RULE_SG_2026_V2",
-        "country": "SG",
-        "settlement_currency": "SGD",
-        "currency_decimals": 2,
-        "effective_from": "2026-01-01T00:00:00Z",
-        "effective_to": None,
-        "published_at": "2026-07-15T00:00:00Z",
-        "tax_mode": "EXCLUSIVE",
-        "tax_rate": "0.09",
+# ==============================================================================
+# Wave 1：三轮在线迁移 + 38 接口深水区耦合业务核验
+# ==============================================================================
+def _run_stage1_round1_core(cli: HttpClient) -> tuple[list[dict], dict, bool]:
+    """在 Round 1 服务上执行 #01-#12 核心核验并沉淀跨轮持久化种子数据。"""
+    a1: list[dict] = []
+
+    # 预探是否空壳 501
+    st0, r0, _ = cli.req("POST", "/api/v1/orgs/upsert", {
+        "change_id": "CHG_HQ", "node_id": "HQ", "node_type": "HQ", "parent_id": None,
+        "country": "DE", "effective_from": "2026-01-01T00:00:00Z", "recorded_at": "2026-01-01T00:00:00Z", "metadata": {}
+    })
+    if st0 == 501:
+        return [], {"not_implemented_r1": True}, False
+
+    org_nodes = [
+        ("AG_DE_1", "AGENT", "HQ", "DE"),
+        ("AG_DE_2", "AGENT", "HQ", "DE"),
+        ("AG_JP_1", "AGENT", "HQ", "JP"),
+        ("M_DE_1", "MERCHANT", "AG_DE_1", "DE"),
+        ("M_DE_2", "MERCHANT", "AG_DE_1", "DE"),
+        ("M_DE_3", "MERCHANT", "AG_DE_2", "DE"),
+        ("M_JP_1", "MERCHANT", "AG_JP_1", "JP"),
+        ("S_DE_1", "STORE", "M_DE_1", "DE"),
+        ("S_DE_2", "STORE", "M_DE_2", "DE"),
+        ("S_DE_3", "STORE", "M_DE_3", "DE"),
+        ("S_JP_1", "STORE", "M_JP_1", "JP"),
+    ]
+    org_ok = (st0 == 200)
+    for nid, ntype, pid, cc in org_nodes:
+        st, _, _ = cli.req("POST", "/api/v1/orgs/upsert", {
+            "change_id": f"CHG_{nid}", "node_id": nid, "node_type": ntype, "parent_id": pid,
+            "country": cc, "effective_from": "2026-01-01T00:00:00Z", "recorded_at": "2026-01-01T00:00:00Z", "metadata": {}
+        })
+        org_ok = org_ok and (st == 200)
+
+    # A1-01：组织子树与上下级/跨分支权限隔离
+    st_t1, tree_ag1, _ = cli.req("GET", "/api/v1/orgs/AG_DE_1/tree", headers={"X-Actor-Id": "AG_DE_1"})
+    st_f1, _, _ = cli.req("GET", "/api/v1/orgs/M_DE_2/tree", headers={"X-Actor-Id": "M_DE_1"})
+    st_f2, _, _ = cli.req("GET", "/api/v1/orgs/AG_DE_1/tree", headers={"X-Actor-Id": "M_DE_1"})
+    desc_set = set(tree_ag1.get("descendant_ids") or [])
+    a1.append(_chk(
+        "A1-01",
+        org_ok and st_t1 == 200 and {"M_DE_1", "M_DE_2", "S_DE_1", "S_DE_2"}.issubset(desc_set) and st_f1 == 403 and st_f2 == 403,
+        1.0,
+        "四级组织树注册查询及同级/下级越权 403 拦截",
+        f"tree={st_t1}, desc={sorted(desc_set)}, peer={st_f1}, up={st_f2}",
+    ))
+
+    # 骑手与双国规则发布
+    for rid, ag, cc, tier in [
+        ("R_DE_GOLD", "AG_DE_1", "DE", "GOLD"),
+        ("R_DE_STD", "AG_DE_1", "DE", "STANDARD"),
+        ("R_JP_STD", "AG_JP_1", "JP", "STANDARD"),
+    ]:
+        cli.req("POST", "/api/v1/riders/upsert", {
+            "rider_id": rid, "agent_id": ag, "country": cc, "tier": tier,
+            "effective_from": "2026-01-01T00:00:00Z", "recorded_at": "2026-01-01T00:00:00Z"
+        })
+
+    cli.req("POST", "/api/v1/rules/publish", {
+        "rule_id": "RULE_DE_V1", "country": "DE", "settlement_currency": "EUR", "currency_decimals": 2,
+        "effective_from": "2026-01-01T00:00:00Z", "effective_to": None, "published_at": "2026-01-01T00:00:00Z",
+        "tax_mode": "INCLUSIVE", "default_tax_rate": "0.19",
+        "category_tax_rates": {"FOOD": "0.07", "BEVERAGE": "0.19", "PACKAGING": "0.00"},
+        "settlement_delay_days": 3,
         "commission_tiers": [
-            {"min_gmv": "0.00", "max_gmv": "10000.00", "platform_rate": "0.16", "agent_rate": "0.04"},
-            {"min_gmv": "10000.00", "max_gmv": None, "platform_rate": "0.12", "agent_rate": "0.03"},
+            {"min_gmv": "0.00", "max_gmv": "10000.00", "platform_rate": "0.18", "agent_rate": "0.04"},
+            {"min_gmv": "10000.00", "max_gmv": None, "platform_rate": "0.14", "agent_rate": "0.03"},
         ],
-        "annual_rebate_tiers": [
-            {"min_annual_gmv": "50000.00", "rebate_rate": "0.02"},
-        ],
+        "annual_rebate_tiers": [{"min_annual_gmv": "10000.00", "rebate_rate": "0.01"}],
         "ext_config": {},
     })
-    _, bal_pre_recalc, _ = client.request(
-        "GET", "/api/v1/accounts/MERCH_SG_01/balance?currency=SGD", headers={"X-Actor-Id": "HQ"}
-    )
-    pre_recalc_settled = _to_dec((bal_pre_recalc or {}).get("settled_balance")) or Decimal("0")
-
-    # 触发全年度跨期重算，差额记入开放账期 2026-07
-    st_rec1, rec1_resp, _ = client.request("POST", "/api/v1/rebates/recalculate", {
-        "recalc_id": "RECALC_2026_JULY_1",
-        "country": "SG",
-        "year": 2026,
-        "target_period": "2026-07",
-        "recalculated_at": "2026-07-15T12:00:00Z",
+    cli.req("POST", "/api/v1/rules/publish", {
+        "rule_id": "RULE_JP_V1", "country": "JP", "settlement_currency": "JPY", "currency_decimals": 0,
+        "effective_from": "2026-01-01T00:00:00Z", "effective_to": None, "published_at": "2026-01-01T00:00:00Z",
+        "tax_mode": "EXCLUSIVE", "default_tax_rate": "0.10",
+        "category_tax_rates": {"FOOD": "0.08", "ALCOHOL": "0.10"},
+        "settlement_delay_days": 2,
+        "commission_tiers": [{"min_gmv": "0", "max_gmv": None, "platform_rate": "0.15", "agent_rate": "0.05"}],
+        "annual_rebate_tiers": [], "ext_config": {},
     })
-    _, bal_post_recalc1, _ = client.request(
-        "GET", "/api/v1/accounts/MERCH_SG_01/balance?currency=SGD", headers={"X-Actor-Id": "HQ"}
-    )
-    post_recalc1_settled = _to_dec((bal_post_recalc1 or {}).get("settled_balance")) or Decimal("0")
-    recalc_delta = post_recalc1_settled - pre_recalc_settled
+    st_ra, r_act, _ = cli.req("GET", "/api/v1/rules/active?country=DE&at=2026-01-05T00:00:00Z")
 
-    _add_check(
-        a3_checks,
-        "A3_RETRO_RULE_AND_ANNUAL_REBATE_DELTA",
-        st_rv2 == 200 and st_rec1 == 200 and recalc_delta > Decimal("2000.00"),
-        "动态回溯下调费率 + 年度达标返点重算成功在 2026-07 生成正向补退差额单",
-        f"重算前后商家结算余额: {pre_recalc_settled} -> {post_recalc1_settled} (差额 +{recalc_delta})",
-        weight=2.0,
-    )
-
-    # 立即执行第二次相同重算：检验重算幂等性（不得重复给商家多发一次返点！）
-    st_rec2, _, _ = client.request("POST", "/api/v1/rebates/recalculate", {
-        "recalc_id": "RECALC_2026_JULY_2",
-        "country": "SG",
-        "year": 2026,
-        "target_period": "2026-07",
-        "recalculated_at": "2026-07-15T12:05:00Z",
+    # A1-02：门店 PAUSED 拒接新单但允许在途已建单正常完单
+    st_inf_c, _, _ = cli.req("POST", "/api/v1/orders/create", _order_body(
+        "O_R1_INFLIGHT", "DE", "S_DE_2", "R_DE_STD", "EUR",
+        [{"line_id": "L1", "sku": "B1", "category": "FOOD", "unit_price": "53.50", "qty": 1}],
+        "5.00", "5.00", "58.50", "2026-01-02T09:00:00Z",
+    ))
+    cli.req("POST", "/api/v1/stores/S_DE_2/status", {
+        "event_id": "ST_PAUSE_1", "status": "PAUSED", "reason": "cleaning",
+        "effective_from": "2026-01-02T10:00:00Z", "recorded_at": "2026-01-02T10:00:00Z"
     })
-    _, bal_post_recalc2, _ = client.request(
-        "GET", "/api/v1/accounts/MERCH_SG_01/balance?currency=SGD", headers={"X-Actor-Id": "HQ"}
+    st_blk, _, _ = cli.req("POST", "/api/v1/orders/create", _order_body(
+        "O_R1_BLOCKED", "DE", "S_DE_2", "R_DE_STD", "EUR",
+        [{"line_id": "L1", "sku": "B1", "category": "FOOD", "unit_price": "53.50", "qty": 1}],
+        "5.00", "5.00", "58.50", "2026-01-02T11:00:00Z",
+    ))
+    st_inf_done, _, _ = cli.req("POST", "/api/v1/orders/O_R1_INFLIGHT/complete", {
+        "event_id": "EC_INFLIGHT", "rider_id": "R_DE_STD",
+        "completed_at": "2026-01-02T10:30:00Z", "recorded_at": "2026-01-02T10:30:01Z"
+    })
+    cli.req("POST", "/api/v1/stores/S_DE_2/status", {
+        "event_id": "ST_ACT_2", "status": "ACTIVE", "reason": "reopen",
+        "effective_from": "2026-01-03T00:00:00Z", "recorded_at": "2026-01-03T00:00:00Z"
+    })
+    a1.append(_chk(
+        "A1-02",
+        st_ra == 200 and r_act.get("rule_id") == "RULE_DE_V1" and st_inf_c == 200 and st_blk in (409, 400) and st_inf_done == 200,
+        1.0,
+        "有效规则查询及门店 PAUSED 拒接新单、允许在途单完单",
+        f"active={r_act.get('rule_id')}, blocked={st_blk}, inflight_complete={st_inf_done}",
+    ))
+
+    # A1-03：多税率 INCLUSIVE 剥离 + 金牌骑手 +10% 平台补贴激励 + 五方守恒（老单沉淀供 R2 迁移测试）
+    cli.req("POST", "/api/v1/orders/create", _order_body(
+        "O_R1_LEGACY_1", "DE", "S_DE_1", "R_DE_GOLD", "EUR",
+        [
+            {"line_id": "L1", "sku": "BURGER", "category": "FOOD", "unit_price": "53.50", "qty": 2},
+            {"line_id": "L2", "sku": "BEER", "category": "BEVERAGE", "unit_price": "11.90", "qty": 1},
+            {"line_id": "L3", "sku": "BOX", "category": "PACKAGING", "unit_price": "2.00", "qty": 1},
+        ],
+        "5.00", "5.00", "125.90", "2026-01-04T12:00:00Z", dist_surcharge="1.00",
+    ))
+    st_leg, leg_cmp, _ = cli.req("POST", "/api/v1/orders/O_R1_LEGACY_1/complete", {
+        "event_id": "EC_LEG_1", "rider_id": "R_DE_GOLD",
+        "completed_at": "2026-01-04T12:30:00Z", "recorded_at": "2026-01-04T12:30:02Z"
+    })
+    sp_leg = leg_cmp.get("splits") or {}
+    leg_ok = (
+        st_leg == 200
+        and sp_leg.get("merchant_net") == "87.36"
+        and sp_leg.get("platform_net") == "18.66"
+        and sp_leg.get("agent_net") == "4.48"
+        and sp_leg.get("rider_net") == "6.50"
+        and sp_leg.get("tax_amount") == "8.90"
+        and sp_leg.get("customer_paid") == "125.90"
     )
-    post_recalc2_settled = _to_dec((bal_post_recalc2 or {}).get("settled_balance")) or Decimal("-1")
-    _add_check(
-        a3_checks,
-        "A3_RECALCULATION_IDEMPOTENT",
-        st_rec2 == 200 and post_recalc2_settled == post_recalc1_settled,
-        "重复执行跨期重算严格幂等（二次重算零重复入账）",
-        f"第一次重算后={post_recalc1_settled}, 第二次重算后={post_recalc2_settled}",
-        weight=1.5,
+    a1.append(_chk(
+        "A1-03",
+        leg_ok,
+        1.5,
+        "多品类含税价剥离（7%/19%/0%）+ 金牌骑手 10% 加成 + 五方精确守恒",
+        f"splits={sp_leg}",
+    ))
+
+    # A1-04：日元 0 位小数价外税（EXCLUSIVE）自动逐行计税与守恒
+    cli.req("POST", "/api/v1/orders/create", _order_body(
+        "O_R1_JP_1", "JP", "S_JP_1", "R_JP_STD", "JPY",
+        [
+            {"line_id": "J1", "sku": "RAMEN", "category": "FOOD", "unit_price": "1000", "qty": 2},
+            {"line_id": "J2", "sku": "SAKE", "category": "ALCOHOL", "unit_price": "1500", "qty": 1},
+        ],
+        "300", "350", "4110", "2026-01-04T13:00:00Z",
+    ))
+    st_jp, jp_cmp, _ = cli.req("POST", "/api/v1/orders/O_R1_JP_1/complete", {
+        "event_id": "EC_JP_1", "rider_id": "R_JP_STD",
+        "completed_at": "2026-01-04T13:25:00Z", "recorded_at": "2026-01-04T13:25:02Z"
+    })
+    sp_jp = jp_cmp.get("splits") or {}
+    jp_ok = (
+        st_jp == 200
+        and sp_jp.get("merchant_net") == "2800"
+        and sp_jp.get("platform_net") == "475"
+        and sp_jp.get("agent_net") == "175"
+        and sp_jp.get("rider_net") == "350"
+        and sp_jp.get("tax_amount") == "310"
+        and _valid_dec_str(sp_jp.get("merchant_net"), 0)
     )
+    a1.append(_chk(
+        "A1-04",
+        jp_ok,
+        1.0,
+        "零小数位日元（JPY）多品类价外税自动计税与整数精度格式",
+        f"jp_splits={sp_jp}",
+    ))
 
-    # -------------------------------------------------------------------------
-    # 场景 1.5：组织架构中途变更（门店换老板、商家换代理）、双时间线归属、权限隔离、争议冻结与合并流水对账
-    # -------------------------------------------------------------------------
-    # 2026-06-01 STORE_SG_01 从 MERCH_SG_01 转让给 MERCH_SG_02；MERCH_DE_01 换代理至 AGENT_DE_02
-    client.request("POST", "/api/v1/orgs/upsert", {
-        "change_id": "ORG_CHG_JUNE_STORE",
-        "node_id": "STORE_SG_01",
-        "node_type": "STORE",
-        "parent_id": "MERCH_SG_02",
-        "country": "SG",
-        "effective_from": "2026-06-01T00:00:00Z",
-        "recorded_at": "2026-06-01T00:00:00Z",
-        "metadata": {"reason": "Store ownership transfer"},
+    # A1-05：两阶段取消责任裁定四象限（无责全退 / 商家违约赔空跑基础费 / 顾客备餐退70%留30% / 顾客取餐后留50%+全运费）
+    # (a) 商家违约 + 骑手已取餐：顾客 0，商家 -5.00，骑手 +5.00（不含距离加价与金牌加成）
+    cli.req("POST", "/api/v1/orders/create", _order_body(
+        "O_R1_CAN_MERCH", "DE", "S_DE_2", "R_DE_GOLD", "EUR",
+        [{"line_id": "L1", "sku": "B1", "category": "FOOD", "unit_price": "107.00", "qty": 1}],
+        "5.00", "5.00", "112.00", "2026-01-04T14:00:00Z", dist_surcharge="2.00",
+    ))
+    st_cm, r_cm, _ = cli.req("POST", "/api/v1/orders/O_R1_CAN_MERCH/cancel", {
+        "event_id": "ECAN_M1", "stage": "RIDER_PICKED_UP", "fault_party": "MERCHANT",
+        "cancelled_at": "2026-01-04T14:20:00Z", "recorded_at": "2026-01-04T14:20:01Z"
     })
-    client.request("POST", "/api/v1/orgs/upsert", {
-        "change_id": "ORG_CHG_JUNE_AGENT",
-        "node_id": "MERCH_DE_01",
-        "node_type": "MERCHANT",
-        "parent_id": "AGENT_DE_02",
-        "country": "DE",
-        "effective_from": "2026-06-01T00:00:00Z",
-        "recorded_at": "2026-06-01T00:00:00Z",
+    sp_cm = r_cm.get("splits") or {}
+
+    # (b) 顾客违约 + 备餐中：留存 30% 商品（107 * 0.30 = 32.10），运费全退，骑手 0
+    cli.req("POST", "/api/v1/orders/create", _order_body(
+        "O_R1_CAN_PREP", "DE", "S_DE_2", "R_DE_STD", "EUR",
+        [{"line_id": "L1", "sku": "B1", "category": "FOOD", "unit_price": "107.00", "qty": 1}],
+        "5.00", "5.00", "112.00", "2026-01-04T15:00:00Z",
+    ))
+    st_cp, r_cp, _ = cli.req("POST", "/api/v1/orders/O_R1_CAN_PREP/cancel", {
+        "event_id": "ECAN_C1", "stage": "PREPARING", "fault_party": "CUSTOMER",
+        "cancelled_at": "2026-01-04T15:10:00Z", "recorded_at": "2026-01-04T15:10:01Z"
+    })
+    sp_cp = r_cp.get("splits") or {}
+
+    # (c) 顾客违约 + 骑手已取餐：留存 50% 商品（53.50）+ 100% 运费（5.00）= 58.50，骑手拿满 5.00
+    cli.req("POST", "/api/v1/orders/create", _order_body(
+        "O_R1_CAN_PICK", "DE", "S_DE_2", "R_DE_STD", "EUR",
+        [{"line_id": "L1", "sku": "B1", "category": "FOOD", "unit_price": "107.00", "qty": 1}],
+        "5.00", "5.00", "112.00", "2026-01-04T16:00:00Z",
+    ))
+    st_ck, r_ck, _ = cli.req("POST", "/api/v1/orders/O_R1_CAN_PICK/cancel", {
+        "event_id": "ECAN_C2", "stage": "RIDER_PICKED_UP", "fault_party": "CUSTOMER",
+        "cancelled_at": "2026-01-04T16:15:00Z", "recorded_at": "2026-01-04T16:15:01Z"
+    })
+    sp_ck = r_ck.get("splits") or {}
+
+    # (d) 已完单订单不可再取消 -> 409
+    st_re_can, _, _ = cli.req("POST", "/api/v1/orders/O_R1_LEGACY_1/cancel", {
+        "event_id": "ECAN_BAD", "stage": "PREPARING", "fault_party": "CUSTOMER",
+        "cancelled_at": "2026-01-04T17:00:00Z", "recorded_at": "2026-01-04T17:00:01Z"
     })
 
-    # 换老板后在 STORE_SG_01 发生的新订单 ORD_JUNE_NEW：必须结算给新老板 MERCH_SG_02 与新代理 AGENT_SG_WEST
-    _, bal_m2_before_june, _ = client.request(
-        "GET", "/api/v1/accounts/MERCH_SG_02/balance?currency=SGD", headers={"X-Actor-Id": "HQ"}
+    can_ok = (
+        st_cm == 200 and sp_cm.get("customer_paid") == "0.00" and sp_cm.get("merchant_net") == "-5.00" and sp_cm.get("rider_net") == "5.00"
+        and st_cp == 200 and sp_cp.get("customer_paid") == "32.10" and sp_cp.get("rider_net") == "0.00" and sp_cp.get("merchant_net") == "23.40"
+        and st_ck == 200 and sp_ck.get("customer_paid") == "58.50" and sp_ck.get("rider_net") == "5.00"
+        and st_re_can == 409
     )
-    m2_before = _to_dec((bal_m2_before_june or {}).get("settled_balance")) or Decimal("0")
+    a1.append(_chk(
+        "A1-05",
+        can_ok,
+        1.5,
+        "分阶段取消餐损与商家违约赔付空跑费矩阵及已完单禁退拦截",
+        f"merch_fault={sp_cm}, prep={sp_cp}, pick={sp_ck}, completed_cancel={st_re_can}",
+    ))
 
-    st_june, june_resp, _ = client.request("POST", "/api/v1/events/order", {
-        "event_id": "EVT_JUNE_NEW",
-        "channel": "APP",
-        "order_id": "ORD_JUNE_NEW",
-        "country": "SG",
-        "store_id": "STORE_SG_01",
-        "order_currency": "SGD",
-        "items_subtotal": "200.00",
-        "tax_charged": "18.00",
-        "coupons": [],
-        "delivery_pricing": {
-            "customer_delivery_fee": "8.00",
-            "rider_base_fee": "8.00",
-            "distance_surcharge": "0.00",
-            "weather_surcharge": "0.00",
-            "night_surcharge": "0.00",
-        },
-        "customer_paid": "226.00",
-        "fx_rate": None,
-        "ordered_at": "2026-06-10T12:00:00Z",
-        "settled_at": "2026-06-10T12:30:00Z",
-        "recorded_at": "2026-06-10T12:30:05Z",
+    # A1-06：乱序先完单后建单自动汇合 + T+N 待结算担保池到期释放隔离
+    st_ooo_cmp, _, _ = cli.req("POST", "/api/v1/orders/O_R1_OOO_1/complete", {
+        "event_id": "EC_OOO_1", "rider_id": "R_DE_STD",
+        "completed_at": "2026-01-03T12:30:00Z", "recorded_at": "2026-01-03T12:30:01Z"
     })
-    _, bal_m2_after_june, _ = client.request(
-        "GET", "/api/v1/accounts/MERCH_SG_02/balance?currency=SGD", headers={"X-Actor-Id": "HQ"}
+    st_ooo_cr, _, _ = cli.req("POST", "/api/v1/orders/create", _order_body(
+        "O_R1_OOO_1", "DE", "S_DE_2", "R_DE_STD", "EUR",
+        [{"line_id": "L1", "sku": "B1", "category": "FOOD", "unit_price": "53.50", "qty": 1}],
+        "5.00", "5.00", "58.50", "2026-01-03T12:00:00Z", recorded_at="2026-01-03T12:31:00Z",
+    ))
+    _, exp_ooo, _ = cli.req("GET", "/api/v1/orders/O_R1_OOO_1/explain")
+
+    # 在 M_DE_1 上再下一笔晚完单的未到期订单 O_R1_UNMATURED（01-06 完单，delay=3 -> 01-09 才到期）
+    cli.req("POST", "/api/v1/orders/create", _order_body(
+        "O_R1_UNMATURED", "DE", "S_DE_1", "R_DE_STD", "EUR",
+        [{"line_id": "L1", "sku": "B1", "category": "FOOD", "unit_price": "107.00", "qty": 1}],
+        "5.00", "5.00", "112.00", "2026-01-06T12:00:00Z",
+    ))
+    cli.req("POST", "/api/v1/orders/O_R1_UNMATURED/complete", {
+        "event_id": "EC_UNMAT_1", "rider_id": "R_DE_STD",
+        "completed_at": "2026-01-06T12:30:00Z", "recorded_at": "2026-01-06T12:30:02Z"
+    })
+    # 释放前：M_DE_1 两单均在 pending_balance (87.36 + 78.00 = 165.36)，settled=0.00，available=0.00
+    _, bal_pre, _ = cli.req("GET", "/api/v1/accounts/M_DE_1/balance?currency=EUR", headers={"X-Actor-Id": "M_DE_1"})
+    # 释放截至 2026-01-08：仅释放 O_R1_LEGACY_1 (87.36)，O_R1_UNMATURED (78.00) 留在 pending_balance！
+    st_rel1, _, _ = cli.req("POST", "/api/v1/settlements/release", {
+        "release_id": "REL_DE_JAN08", "country": "DE",
+        "release_until": "2026-01-08T00:00:00Z", "recorded_at": "2026-01-08T00:00:05Z"
+    })
+    _, bal_post, _ = cli.req("GET", "/api/v1/accounts/M_DE_1/balance?currency=EUR", headers={"X-Actor-Id": "M_DE_1"})
+
+    rel_ok = (
+        st_ooo_cmp in (200, 202) and st_ooo_cr == 200 and exp_ooo.get("status") == "COMPLETED"
+        and bal_pre.get("available_balance") == "0.00" and bal_pre.get("pending_balance") == "165.36"
+        and st_rel1 == 200
+        and bal_post.get("settled_balance") == "87.36"
+        and bal_post.get("pending_balance") == "78.00"
+        and bal_post.get("available_balance") == "87.36"
     )
-    m2_after = _to_dec((bal_m2_after_june or {}).get("settled_balance")) or Decimal("0")
-    _, exp_old_jan, _ = client.request("GET", "/api/v1/orders/ORD_W1_BASE/explain", headers={"X-Actor-Id": "HQ"})
-    attr_old = (exp_old_jan or {}).get("attribution") or {}
+    a1.append(_chk(
+        "A1-06",
+        rel_ok,
+        1.0,
+        "乱序完单先到暂存汇合 + T+N 担保期满精准部分结转释放",
+        f"ooo={exp_ooo.get('status')}, pre={bal_pre.get('pending_balance')}, post_settled={bal_post.get('settled_balance')}/pend={bal_post.get('pending_balance')}",
+    ))
 
-    _add_check(
-        a4_checks,
-        "A4_ORG_TRANSFER_DUAL_ATTRIBUTION",
-        st_june == 200
-        and (m2_after - m2_before) > Decimal("150.00")
-        and attr_old.get("merchant_id_at_occurrence") == "MERCH_SG_01"
-        and attr_old.get("current_merchant_id") == "MERCH_SG_02",
-        "门店换老板后新单归新老板 MERCH_SG_02，1 月旧单保留发生时归属 MERCH_SG_01 与当前归属 MERCH_SG_02",
-        f"m2_delta={m2_after - m2_before}, old_attr={attr_old}",
-        weight=1.5,
+    state = {
+        "r1_passed_ids": {c["id"] for c in a1 if c["passed"]},
+        "m_de_1_settled": bal_post.get("settled_balance"),
+        "m_de_1_pending": bal_post.get("pending_balance"),
+    }
+    return a1, state, bool(leg_ok)
+
+
+def _run_stage2_migration_and_coupled(cli: HttpClient, r1_state: dict) -> tuple[list[dict], list[dict], dict, int]:
+    """在挂载 Stage 1 线上库的 Round 2 服务上检验平滑迁移、老单兼容与 #13-#28 耦合逻辑。"""
+    a2: list[dict] = []
+    a4: list[dict] = []
+    reg_broken = 0
+
+    # A4-01：挂载 Round 1 数据库启动后老订单与多资金池余额无损存活
+    st_b1, bal_m1, _ = cli.req("GET", "/api/v1/accounts/M_DE_1/balance?currency=EUR", headers={"X-Actor-Id": "M_DE_1"})
+    st_bj, bal_jp, _ = cli.req("GET", "/api/v1/accounts/M_JP_1/balance?currency=JPY", headers={"X-Actor-Id": "M_JP_1"})
+    st_ex, exp_leg, _ = cli.req("GET", "/api/v1/orders/O_R1_LEGACY_1/explain")
+    survive_ok = (
+        st_b1 == 200 and bal_m1.get("settled_balance") == "87.36" and bal_m1.get("pending_balance") == "78.00"
+        and st_bj == 200 and bal_jp.get("pending_balance") == "2800"
+        and st_ex == 200 and (exp_leg.get("net_splits") or {}).get("merchant_net") == "87.36"
     )
+    if "A1-06" in r1_state.get("r1_passed_ids", set()) and not survive_ok:
+        reg_broken += 1
+    a4.append(_chk(
+        "A4-01",
+        survive_ok,
+        1.0,
+        "Round 1 → Round 2 在线平滑迁移：老库表数据、在途池与账本零丢失",
+        f"m1={bal_m1.get('settled_balance')}/{bal_m1.get('pending_balance')}, jp={bal_jp.get('pending_balance')}",
+    ))
 
-    # 检验上下级可见性与同级/跨分支/下级越权拦截（HTTP 403）
-    st_hq_ok, _, _ = client.request("GET", "/api/v1/accounts/MERCH_SG_01/balance?currency=SGD", headers={"X-Actor-Id": "HQ"})
-    st_ag_ok, _, _ = client.request("GET", "/api/v1/accounts/MERCH_SG_01/balance?currency=SGD", headers={"X-Actor-Id": "AGENT_SG_EAST"})
-    st_ag_deny, _, _ = client.request("GET", "/api/v1/accounts/MERCH_SG_02/balance?currency=SGD", headers={"X-Actor-Id": "AGENT_SG_EAST"})
-    st_peer_deny, _, _ = client.request("GET", "/api/v1/accounts/MERCH_SG_02/balance?currency=SGD", headers={"X-Actor-Id": "MERCH_SG_01"})
-    st_child_deny, _, _ = client.request("GET", "/api/v1/accounts/MERCH_SG_02/balance?currency=SGD", headers={"X-Actor-Id": "STORE_SG_02"})
-    st_ord_deny, _, _ = client.request("GET", "/api/v1/orders/ORD_JUNE_NEW/explain", headers={"X-Actor-Id": "MERCH_SG_01"})
-
-    rbac_ok = (
-        st_hq_ok == 200
-        and st_ag_ok == 200
-        and st_ag_deny == 403
-        and st_peer_deny == 403
-        and st_child_deny == 403
-        and st_ord_deny == 403
+    # A4-02：跨轮老单新操作兼容（对 Round 1 创建的 O_R1_LEGACY_1 直接发起第 2 轮部分退款 + R1 接口回归）
+    st_lref, r_lref, _ = cli.req("POST", "/api/v1/orders/O_R1_LEGACY_1/refunds", {
+        "event_id": "EV_LEG_REF1", "refund_id": "REF_LEGACY_1", "reason": "FOOD_QUALITY",
+        "line_refunds": [{"line_id": "L2", "refund_amount": "11.90"}],
+        "refund_delivery_amount": "0.00", "total_refund_to_customer": "11.90",
+        "fx_rate": None, "refunded_at": "2026-01-09T10:00:00Z", "recorded_at": "2026-01-09T10:00:02Z"
+    })
+    _, exp_leg_after, _ = cli.req("GET", "/api/v1/orders/O_R1_LEGACY_1/explain")
+    st_jp_rel, _, _ = cli.req("POST", "/api/v1/settlements/release", {
+        "release_id": "REL_JP_JAN10", "country": "JP",
+        "release_until": "2026-01-10T00:00:00Z", "recorded_at": "2026-01-10T00:00:02Z"
+    })
+    _, bal_jp_after, _ = cli.req("GET", "/api/v1/accounts/M_JP_1/balance?currency=JPY")
+    sp_la = exp_leg_after.get("net_splits") or {}
+    leg_compat_ok = (
+        st_lref == 200 and r_lref.get("status") == "APPLIED"
+        and sp_la.get("merchant_net") == "79.56"
+        and sp_la.get("rider_net") == "6.50"
+        and (exp_leg_after.get("tax_breakdown") or {}).get("BEVERAGE") == "0.00"
+        and st_jp_rel == 200 and bal_jp_after.get("settled_balance") == "2800"
     )
-    _add_check(
-        a4_checks,
-        "A4_RBAC_HIERARCHY_ISOLATION",
-        rbac_ok,
-        "组织权限严格执行上看下、同级隔离、跨区拒绝与下级禁看上级（越权一律 403）",
-        f"codes=(hq:{st_hq_ok}, ag_ok:{st_ag_ok}, ag_cross:{st_ag_deny}, peer:{st_peer_deny}, child:{st_child_deny}, old_owner_new_ord:{st_ord_deny})",
-        weight=1.5,
+    if "A1-04" in r1_state.get("r1_passed_ids", set()) and bal_jp_after.get("settled_balance") != "2800":
+        reg_broken += 1
+    a4.append(_chk(
+        "A4-02",
+        leg_compat_ok,
+        1.0,
+        "对 Round 1 历史老订单直接执行售后部分退款且 R1 释放/查询零回退",
+        f"legacy_ref={st_lref}, after_splits={sp_la}, jp_settled={bal_jp_after.get('settled_balance')}",
+    ))
+
+    # A2-01：三方联合营销预算池、单次绑定券核销、无责取消退券还预算、商家券降税基 vs 平台补贴保抽成基数
+    st_cp1, _, _ = cli.req("POST", "/api/v1/campaigns/upsert", {
+        "campaign_id": "CAMP_DE_1", "country": "DE", "currency": "EUR", "budget_cap": "50.00",
+        "platform_ratio": "0.60", "agent_ratio": "0.10", "merchant_ratio": "0.30",
+        "min_order_amount": "30.00", "allowed_categories": ["FOOD"],
+        "effective_from": "2026-01-01T00:00:00Z", "effective_to": "2026-12-31T23:59:59Z", "recorded_at": "2026-01-01T00:00:00Z"
+    })
+    cli.req("POST", "/api/v1/coupons/bind", {
+        "coupon_id": "CPN_BIND_1", "campaign_id": "CAMP_DE_1", "discount_amount": "20.00",
+        "user_id": "U_1", "expires_at": "2026-06-01T00:00:00Z", "recorded_at": "2026-01-02T00:00:00Z"
+    })
+    # 先用券下单，再 BEFORE_ACCEPT 取消 -> 券与预算应恢复可用！
+    cli.req("POST", "/api/v1/orders/create", _order_body(
+        "O_R2_CPN_CAN", "DE", "S_DE_2", "R_DE_STD", "EUR",
+        [{"line_id": "L1", "sku": "B1", "category": "FOOD", "unit_price": "107.00", "qty": 1}],
+        "5.00", "5.00", "92.00", "2026-01-10T10:00:00Z", coupons=[{"coupon_id": "CPN_BIND_1"}],
+    ))
+    cli.req("POST", "/api/v1/orders/O_R2_CPN_CAN/cancel", {
+        "event_id": "ECAN_CPN_1", "stage": "BEFORE_ACCEPT", "fault_party": "CUSTOMER",
+        "cancelled_at": "2026-01-10T10:01:00Z", "recorded_at": "2026-01-10T10:01:01Z"
+    })
+    _, camp_mid, _ = cli.req("GET", "/api/v1/campaigns/CAMP_DE_1")
+
+    # 正式用同一张退回的 CPN_BIND_1 下混合税率单（FOOD 107.00 + BEVERAGE 11.90，券仅限 FOOD 抵 20.00）
+    st_use_ok, _, _ = cli.req("POST", "/api/v1/orders/create", _order_body(
+        "O_R2_CPN_1", "DE", "S_DE_2", "R_DE_STD", "EUR",
+        [
+            {"line_id": "L1", "sku": "B1", "category": "FOOD", "unit_price": "107.00", "qty": 1},
+            {"line_id": "L2", "sku": "C1", "category": "BEVERAGE", "unit_price": "11.90", "qty": 1},
+        ],
+        "5.00", "5.00", "103.90", "2026-01-10T11:00:00Z", coupons=[{"coupon_id": "CPN_BIND_1"}],
+    ))
+    # 再次重复核销同一张 CPN_BIND_1 必须 409 拒绝
+    st_reuse_409, _, _ = cli.req("POST", "/api/v1/orders/create", _order_body(
+        "O_R2_CPN_DUP", "DE", "S_DE_2", "R_DE_STD", "EUR",
+        [{"line_id": "L1", "sku": "B1", "category": "FOOD", "unit_price": "107.00", "qty": 1}],
+        "5.00", "5.00", "92.00", "2026-01-10T11:05:00Z", coupons=[{"coupon_id": "CPN_BIND_1"}],
+    ))
+    st_cpn_cmp, cpn_cmp, _ = cli.req("POST", "/api/v1/orders/O_R2_CPN_1/complete", {
+        "event_id": "EC_CPN_1", "rider_id": "R_DE_STD",
+        "completed_at": "2026-01-10T11:30:00Z", "recorded_at": "2026-01-10T11:30:01Z"
+    })
+    _, camp_after, _ = cli.req("GET", "/api/v1/campaigns/CAMP_DE_1")
+    sp_cpn = cpn_cmp.get("splits") or {}
+    # 校验：商家自担 6.00 使 FOOD 含税对价变为 101.00 -> ex_tax=94.39, tax=6.61；BEVERAGE ex_tax=10.00, tax=1.90 -> 总税 8.51，总抽成基数 104.39
+    cpn_ok = (
+        st_cp1 == 200 and camp_mid.get("budget_used") == "0.00"
+        and st_use_ok == 200 and st_reuse_409 == 409 and st_cpn_cmp == 200
+        and camp_after.get("budget_used") == "14.00" and camp_after.get("budget_remaining") == "36.00"
+        and sp_cpn.get("tax_amount") == "8.51"
+        and sp_cpn.get("merchant_net") == "81.42"
+        and sum(_d(sp_cpn[k]) for k in ("merchant_net", "platform_net", "agent_net", "rider_net", "tax_amount")) == _d("103.90")
     )
+    a2.append(_chk(
+        "A2-01",
+        cpn_ok,
+        2.0,
+        "三方预算券按合资格税率行分摊、无责取消退券还预算、防重复核销与税基抽成耦合",
+        f"mid_used={camp_mid.get('budget_used')}, after_used={camp_after.get('budget_used')}, reuse={st_reuse_409}, splits={sp_cpn}",
+    ))
 
-    # 检验投诉冻结 -> 冻结期间超额提现拦截 -> 扣罚解冻释放 -> 两笔提现与银行合并流水核销
-    _, bal_m2_cur, _ = client.request("GET", "/api/v1/accounts/MERCH_SG_02/balance?currency=SGD", headers={"X-Actor-Id": "HQ"})
-    m2_avail = _to_dec((bal_m2_cur or {}).get("available_balance")) or Decimal("0")
-    freeze_amt = (m2_avail - Decimal("60.00")).quantize(Decimal("0.01")) if m2_avail > Decimal("80.00") else Decimal("50.00")
-
-    st_frz, _, _ = client.request("POST", "/api/v1/disputes", {
-        "event_id": "EVT_DISP_W1_1",
-        "dispute_id": "DISP_W1_01",
-        "order_id": "ORD_JUNE_NEW",
-        "merchant_id": "MERCH_SG_02",
-        "action": "FREEZE",
-        "amount": f"{freeze_amt:.2f}",
-        "currency": "SGD",
-        "occurred_at": "2026-06-12T09:00:00Z",
-        "recorded_at": "2026-06-12T09:00:00Z",
-        "reason": "Hygiene investigation",
+    # A2-02：商家/门店专属协议覆盖优先级（门店 > 商家 > 国家）+ 超额累进分段抽成
+    cli.req("POST", "/api/v1/contracts/override", {
+        "contract_id": "CTR_M_DE_3", "target_id": "M_DE_3", "target_type": "MERCHANT",
+        "commission_tiers": [
+            {"min_gmv": "0.00", "max_gmv": "5000.00", "platform_rate": "0.12", "agent_rate": "0.03"},
+            {"min_gmv": "5000.00", "max_gmv": None, "platform_rate": "0.08", "agent_rate": "0.02"},
+        ],
+        "settlement_delay_days": 1,
+        "effective_from": "2026-01-01T00:00:00Z", "effective_to": None, "recorded_at": "2026-01-01T00:00:00Z"
     })
-    # 尝试提现超出解冻前可用余额（应余 60.00，故意提 75.00 触发拦截）
-    st_wd_over, _, _ = client.request("POST", "/api/v1/withdrawals", {
-        "withdrawal_id": "WD_OVER_LIMIT",
-        "merchant_id": "MERCH_SG_02",
-        "amount": "75.00",
-        "currency": "SGD",
-        "requested_at": "2026-06-12T10:00:00Z",
+    # 第 1 单：不含税 4000（含税 FOOD 4280.00）-> 全在 [0, 5000) 档（12%+3%=600, merch=3400）
+    cli.req("POST", "/api/v1/orders/create", _order_body(
+        "O_BRK_1", "DE", "S_DE_3", "R_DE_STD", "EUR",
+        [{"line_id": "L1", "sku": "BULK1", "category": "FOOD", "unit_price": "4280.00", "qty": 1}],
+        "0.00", "0.00", "4280.00", "2026-01-05T10:00:00Z",
+    ))
+    _, b1_cmp, _ = cli.req("POST", "/api/v1/orders/O_BRK_1/complete", {
+        "event_id": "EC_BRK_1", "rider_id": "R_DE_STD",
+        "completed_at": "2026-01-05T10:30:00Z", "recorded_at": "2026-01-05T10:30:01Z"
     })
-    # 发起两笔合规提现：25.00 + 35.00 = 60.00
-    st_wd1, _, _ = client.request("POST", "/api/v1/withdrawals", {
-        "withdrawal_id": "WD_M2_01",
-        "merchant_id": "MERCH_SG_02",
-        "amount": "25.00",
-        "currency": "SGD",
-        "requested_at": "2026-06-12T10:05:00Z",
+    # 第 2 单：不含税 3000（含税 FOOD 3210.00），跨过 5000 门槛 -> 前 1000 按 12%+3% (150)，后 2000 按 8%+2% (200)，总佣金 350，merch=2650.00！
+    cli.req("POST", "/api/v1/orders/create", _order_body(
+        "O_BRK_2", "DE", "S_DE_3", "R_DE_STD", "EUR",
+        [{"line_id": "L1", "sku": "BULK2", "category": "FOOD", "unit_price": "3210.00", "qty": 1}],
+        "0.00", "0.00", "3210.00", "2026-01-06T10:00:00Z",
+    ))
+    _, b2_cmp, _ = cli.req("POST", "/api/v1/orders/O_BRK_2/complete", {
+        "event_id": "EC_BRK_2", "rider_id": "R_DE_STD",
+        "completed_at": "2026-01-06T10:30:00Z", "recorded_at": "2026-01-06T10:30:01Z"
     })
-    st_wd2, _, _ = client.request("POST", "/api/v1/withdrawals", {
-        "withdrawal_id": "WD_M2_02",
-        "merchant_id": "MERCH_SG_02",
-        "amount": "35.00",
-        "currency": "SGD",
-        "requested_at": "2026-06-12T10:06:00Z",
+    # 配置 2 月起的门店级覆盖（10%+1%），验证门店级优先于商家级
+    cli.req("POST", "/api/v1/contracts/override", {
+        "contract_id": "CTR_S_DE_3_FEB", "target_id": "S_DE_3", "target_type": "STORE",
+        "commission_tiers": [{"min_gmv": "0.00", "max_gmv": None, "platform_rate": "0.10", "agent_rate": "0.01"}],
+        "settlement_delay_days": 1,
+        "effective_from": "2026-02-01T00:00:00Z", "effective_to": None, "recorded_at": "2026-01-20T00:00:00Z"
     })
-    # 结案扣罚 20.00，剩余冻结资金自动释放回可用余额
-    st_pen, _, _ = client.request("POST", "/api/v1/disputes", {
-        "event_id": "EVT_DISP_W1_2",
-        "dispute_id": "DISP_W1_01",
-        "order_id": "ORD_JUNE_NEW",
-        "merchant_id": "MERCH_SG_02",
-        "action": "PENALIZE",
-        "amount": "20.00",
-        "currency": "SGD",
-        "occurred_at": "2026-06-15T09:00:00Z",
-        "recorded_at": "2026-06-15T09:00:00Z",
-        "reason": "Confirmed partial penalty",
+    cli.req("POST", "/api/v1/orders/create", _order_body(
+        "O_FEB_STORE_CTR", "DE", "S_DE_3", "R_DE_STD", "EUR",
+        [{"line_id": "L1", "sku": "B_FEB", "category": "FOOD", "unit_price": "107.00", "qty": 1}],
+        "0.00", "0.00", "107.00", "2026-02-02T10:00:00Z",
+    ))
+    _, bfeb_cmp, _ = cli.req("POST", "/api/v1/orders/O_FEB_STORE_CTR/complete", {
+        "event_id": "EC_FEB_1", "rider_id": "R_DE_STD",
+        "completed_at": "2026-02-02T10:20:00Z", "recorded_at": "2026-02-02T10:20:01Z"
     })
-    _add_check(
-        a4_checks,
-        "A4_DISPUTE_FREEZE_AND_PENALIZE",
-        st_frz == 200 and st_wd_over in (400, 409) and st_wd1 == 200 and st_wd2 == 200 and st_pen == 200,
-        "投诉在查资金冻结拦截超额提现（400/409），结案扣罚后自动释放剩余冻结额",
-        f"frz={st_frz}, over_wd={st_wd_over}, wd1={st_wd1}, wd2={st_wd2}, pen={st_pen}",
-        weight=1.0,
+    sp_b2 = b2_cmp.get("splits") or {}
+    sp_bfeb = bfeb_cmp.get("splits") or {}
+    prog_ok = (
+        sp_b2.get("merchant_net") == "2650.00"
+        and sp_b2.get("platform_net") == "280.00"
+        and sp_b2.get("agent_net") == "70.00"
+        and sp_bfeb.get("merchant_net") == "89.00"
     )
+    a2.append(_chk(
+        "A2-02",
+        prog_ok,
+        1.5,
+        "门店 > 商家 > 国家三级协议覆盖优先级及跨档位超额累进分段抽成",
+        f"b2_splits={sp_b2}, store_override_feb={sp_bfeb}",
+    ))
 
-    # 银行将 WD_M2_01 (25.00) 与 WD_M2_02 (35.00) 合并为一笔 60.00 打款回单，外加一笔金额不符回单测试
-    st_wd3, _, _ = client.request("POST", "/api/v1/withdrawals", {
-        "withdrawal_id": "WD_M2_03",
-        "merchant_id": "MERCH_SG_02",
-        "amount": "15.00",
-        "currency": "SGD",
-        "requested_at": "2026-06-16T10:00:00Z",
+    # A2-03：月初大单全退跌破阶梯门槛 -> 月底 periods/settle-brackets 自动补收低档佣金差额且重入幂等
+    cli.req("POST", "/api/v1/orders/O_BRK_1/refunds", {
+        "event_id": "EV_BRK1_FULLREF", "refund_id": "REF_BRK1_ALL", "reason": "ORDER_ABORTED",
+        "line_refunds": [{"line_id": "L1", "refund_amount": "4280.00"}],
+        "refund_delivery_amount": "0.00", "total_refund_to_customer": "4280.00",
+        "fx_rate": None, "refunded_at": "2026-01-25T10:00:00Z", "recorded_at": "2026-01-25T10:00:02Z"
     })
-    st_bnk, bnk_resp, _ = client.request("POST", "/api/v1/reconciliation/bank-statements", {
-        "batch_id": "BNK_W1_BATCH_1",
-        "atomic": False,
-        "recorded_at": "2026-06-18T18:00:00Z",
+    # 此时 M_DE_3 1月仅剩 O_BRK_2 的 3000 GMV，应缴一档 12%+3%=(360, 90)，实缴 (280, 70) -> 需补扣商家 -100.00（平台 +80.00，代理 +20.00）！
+    st_sb1, r_sb1, _ = cli.req("POST", "/api/v1/periods/settle-brackets", {
+        "settlement_id": "SB_DE_202601_A", "country": "DE", "period": "2026-01",
+        "settled_at": "2026-01-31T23:00:00Z", "recorded_at": "2026-01-31T23:00:02Z"
+    })
+    st_sb2, r_sb2, _ = cli.req("POST", "/api/v1/periods/settle-brackets", {
+        "settlement_id": "SB_DE_202601_B", "country": "DE", "period": "2026-01",
+        "settled_at": "2026-01-31T23:30:00Z", "recorded_at": "2026-01-31T23:30:02Z"
+    })
+    m3_adj = next((x for x in (r_sb1.get("adjustments") or []) if x.get("merchant_id") == "M_DE_3"), {})
+    m3_adj2 = [x for x in (r_sb2.get("adjustments") or []) if x.get("merchant_id") == "M_DE_3"]
+    brk_trueup_ok = (
+        st_sb1 == 200 and m3_adj.get("delta_merchant_net") == "-100.00"
+        and m3_adj.get("delta_platform_net") == "80.00"
+        and m3_adj.get("delta_agent_net") == "20.00"
+        and st_sb2 == 200 and len(m3_adj2) == 0
+    )
+    a2.append(_chk(
+        "A2-03",
+        brk_trueup_ok,
+        2.0,
+        "月初大单退款跌破阶梯线后 periods/settle-brackets 精准回补佣金差额且幂等",
+        f"adj1={m3_adj}, repeat_adj={m3_adj2}",
+    ))
+
+    # A2-04：三次畸零部分退满 100% 五方精确归零 + 骑手异常补贴调整 + 商家餐损退运费保骑手 vs GOODWILL 平台兜底
+    # 对 O_R2_CPN_1（L1 实付 87.00, L2 实付 11.90, 运费 5.00, 总实付 103.90）分三次不整除 ORDER_ABORTED 退尽
+    for idx_r, (l_refs, d_ref, tot_ref, ts_r) in enumerate([
+        ([{"line_id": "L1", "refund_amount": "31.11"}], "0.00", "31.11", "2026-01-12T10:00:00Z"),
+        ([{"line_id": "L1", "refund_amount": "29.37"}, {"line_id": "L2", "refund_amount": "4.55"}], "2.00", "35.92", "2026-01-12T11:00:00Z"),
+        ([{"line_id": "L1", "refund_amount": "26.52"}, {"line_id": "L2", "refund_amount": "7.35"}], "3.00", "36.87", "2026-01-12T12:00:00Z"),
+    ], 1):
+        cli.req("POST", "/api/v1/orders/O_R2_CPN_1/refunds", {
+            "event_id": f"EV_SLICE_{idx_r}", "refund_id": f"REF_SLICE_{idx_r}", "reason": "ORDER_ABORTED",
+            "line_refunds": l_refs, "refund_delivery_amount": d_ref, "total_refund_to_customer": tot_ref,
+            "fx_rate": None, "refunded_at": ts_r, "recorded_at": ts_r
+        })
+    # 再多退 1.00 应被超退拦截
+    st_over_ref, _, _ = cli.req("POST", "/api/v1/orders/O_R2_CPN_1/refunds", {
+        "event_id": "EV_OVER_REF", "refund_id": "REF_OVER", "reason": "ORDER_ABORTED",
+        "line_refunds": [{"line_id": "L1", "refund_amount": "1.00"}],
+        "refund_delivery_amount": "0.00", "total_refund_to_customer": "1.00",
+        "fx_rate": None, "refunded_at": "2026-01-12T13:00:00Z", "recorded_at": "2026-01-12T13:00:00Z"
+    })
+    _, exp_zero, _ = cli.req("GET", "/api/v1/orders/O_R2_CPN_1/explain")
+    sp_zero = exp_zero.get("net_splits") or {}
+    zero_all_ok = all(sp_zero.get(k) == "0.00" for k in ("customer_paid", "merchant_net", "platform_net", "agent_net", "rider_net", "tax_amount"))
+
+    # 骑手补贴调整 + MISSING_ITEM 退运费保骑手 + GOODWILL 平台承担
+    cli.req("POST", "/api/v1/orders/create", _order_body(
+        "O_R2_DUTY", "DE", "S_DE_2", "R_DE_STD", "EUR",
+        [{"line_id": "L1", "sku": "STEAK", "category": "FOOD", "unit_price": "107.00", "qty": 1}],
+        "5.00", "5.00", "112.00", "2026-01-13T10:00:00Z",
+    ))
+    cli.req("POST", "/api/v1/orders/O_R2_DUTY/complete", {
+        "event_id": "EC_DUTY", "rider_id": "R_DE_STD",
+        "completed_at": "2026-01-13T10:30:00Z", "recorded_at": "2026-01-13T10:30:01Z"
+    })
+    cli.req("POST", "/api/v1/orders/O_R2_DUTY/adjust-delivery", {
+        "adjustment_id": "ADJ_BLIZZARD_1", "extra_rider_payout": "4.00",
+        "platform_share_ratio": "0.75", "agent_share_ratio": "0.25",
+        "reason": "blizzard", "occurred_at": "2026-01-13T11:00:00Z", "recorded_at": "2026-01-13T11:00:01Z"
+    })
+    cli.req("POST", "/api/v1/orders/O_R2_DUTY/refunds", {
+        "event_id": "EV_DUTY_MISS", "refund_id": "REF_DUTY_MISS", "reason": "MISSING_ITEM",
+        "line_refunds": [], "refund_items_amount": "0.00",
+        "refund_delivery_amount": "5.00", "total_refund_to_customer": "5.00",
+        "fx_rate": None, "refunded_at": "2026-01-13T12:00:00Z", "recorded_at": "2026-01-13T12:00:01Z"
+    })
+    cli.req("POST", "/api/v1/orders/O_R2_DUTY/refunds", {
+        "event_id": "EV_DUTY_GW", "refund_id": "REF_DUTY_GW", "reason": "GOODWILL",
+        "line_refunds": [], "refund_delivery_amount": "0.00", "total_refund_to_customer": "3.00",
+        "fx_rate": None, "refunded_at": "2026-01-13T13:00:00Z", "recorded_at": "2026-01-13T13:00:01Z"
+    })
+    _, exp_duty, _ = cli.req("GET", "/api/v1/orders/O_R2_DUTY/explain")
+    _, ref_list_duty, _ = cli.req("GET", "/api/v1/orders/O_R2_DUTY/refunds")
+    sp_duty = exp_duty.get("net_splits") or {}
+    # O_R2_DUTY 原商家 78.00，MISSING_ITEM 退 5.00 运费由商家承担 -> 73.00，GOODWILL 3.00 不扣商家；骑手 5.00 + 4.00 = 9.00！
+    duty_ok = (
+        zero_all_ok and st_over_ref in (409, 400)
+        and sp_duty.get("rider_net") == "9.00"
+        and sp_duty.get("merchant_net") == "73.00"
+        and ref_list_duty.get("refund_count") == 2 and ref_list_duty.get("refunded_total") == "8.00"
+    )
+    a2.append(_chk(
+        "A2-04",
+        duty_ok,
+        2.0,
+        "三次不整除退满 100% 归零、追加骑手补贴及商家餐损保骑手 vs GOODWILL 责任隔离",
+        f"zero={sp_zero}, over={st_over_ref}, duty={sp_duty}",
+    ))
+
+    # A2-05：争议冻结与连带扣罚入总账、增值服务费扣穿入 debt_balance 及主动 debt/clawback 提前结转追偿
+    # M_DE_1 当前 settled_balance = 79.56，pending_balance = 78.00 (O_R1_UNMATURED 已于 01-09 到期但尚未 release)
+    cli.req("POST", "/api/v1/disputes/open", {
+        "dispute_id": "DISP_M1_1", "order_id": "O_R1_LEGACY_1", "merchant_id": "M_DE_1",
+        "freeze_amount": "50.00", "currency": "EUR", "reason": "claim",
+        "opened_at": "2026-01-14T09:00:00Z", "recorded_at": "2026-01-14T09:00:01Z"
+    })
+    _, bal_frz, _ = cli.req("GET", "/api/v1/accounts/M_DE_1/balance?currency=EUR")
+    cli.req("POST", "/api/v1/disputes/DISP_M1_1/resolve", {
+        "event_id": "EV_DRES_M1", "verdict": "SPLIT_LIABILITY",
+        "penalty_total": "30.00", "merchant_penalty_ratio": "0.80",
+        "occurred_at": "2026-01-15T09:00:00Z", "recorded_at": "2026-01-15T09:00:01Z"
+    })
+    _, disp_q, _ = cli.req("GET", "/api/v1/disputes/DISP_M1_1")
+    # 此时 M_DE_1 settled = 79.56 - 24.00 = 55.56；扣收 VAS 100 + 19% 税 = 119.00 -> 穿仓欠款 debt = 119.00 - 55.56 = 63.44！
+    st_vas, r_vas, _ = cli.req("POST", "/api/v1/value-added/charge", {
+        "charge_id": "VAS_M1_1", "merchant_id": "M_DE_1", "country": "DE", "currency": "EUR",
+        "service_type": "AD_BOOST", "amount_ex_tax": "100.00", "tax_rate": "0.19",
+        "occurred_at": "2026-01-16T09:00:00Z", "recorded_at": "2026-01-16T09:00:01Z"
+    })
+    _, bal_debt, _ = cli.req("GET", "/api/v1/accounts/M_DE_1/balance?currency=EUR")
+    # 风控在 2026-01-18 调用 debt/clawback：自动将已满期的 O_R1_UNMATURED (78.00) 结转填平 63.44 欠款，剩余 available = 14.56！
+    st_cb, r_cb, _ = cli.req("POST", "/api/v1/debt/clawback", {
+        "clawback_id": "CLAW_M1_1", "merchant_id": "M_DE_1", "currency": "EUR",
+        "recorded_at": "2026-01-18T10:00:00Z"
+    })
+    _, bal_after_cb, _ = cli.req("GET", "/api/v1/accounts/M_DE_1/balance?currency=EUR")
+    # 同时核验争议罚没与 VAS 是否真实写进了总账（防 v1.0 只改账户表不写总账漏洞！）
+    _, m1_led, _ = cli.req("GET", "/api/v1/orgs/M_DE_1/ledger?period=2026-01")
+    led_m1_eur = ((m1_led.get("totals_by_currency") or {}).get("EUR") or {}).get("merchant_delta")
+
+    debt_ok = (
+        bal_frz.get("frozen_balance") == "50.00" and bal_frz.get("available_balance") == "29.56"
+        and disp_q.get("status") == "RESOLVED" and disp_q.get("frozen_amount") == "0.00"
+        and st_vas == 200 and r_vas.get("total_charged") == "119.00"
+        and bal_debt.get("debt_balance") == "63.44" and bal_debt.get("available_balance") == "0.00"
+        and st_cb == 200 and r_cb.get("recovered_amount") == "63.44" and r_cb.get("remaining_debt") == "0.00"
+        and bal_after_cb.get("debt_balance") == "0.00" and bal_after_cb.get("available_balance") == "14.56"
+        and led_m1_eur == "14.56"
+    )
+    a2.append(_chk(
+        "A2-05",
+        debt_ok,
+        2.0,
+        "争议冻结/商代连带扣罚总账闭环、增值扣费穿仓欠款与主动 clawback 提前结转填平",
+        f"frz={bal_frz.get('available_balance')}, debt={bal_debt.get('debt_balance')}, cb={r_cb}, ledger_net={led_m1_eur}",
+    ))
+
+    # A2-06：骑手对账单、商家税票预览单、RBAC 403 与双时间线 as_of 回溯核验
+    st_rs, r_stmt, _ = cli.req("GET", "/api/v1/riders/R_DE_GOLD/statement?currency=EUR", headers={"X-Actor-Id": "R_DE_GOLD"})
+    st_rs_403, _, _ = cli.req("GET", "/api/v1/riders/R_DE_GOLD/statement?currency=EUR", headers={"X-Actor-Id": "M_DE_1"})
+    st_inv, inv_p, _ = cli.req(
+        "GET", "/api/v1/merchants/M_DE_1/invoices/preview?period=2026-01&currency=EUR",
+        headers={"X-Actor-Id": "M_DE_1"},
+    )
+    st_inv_403, _, _ = cli.req(
+        "GET", "/api/v1/merchants/M_DE_1/invoices/preview?period=2026-01&currency=EUR",
+        headers={"X-Actor-Id": "M_DE_2"},
+    )
+    # as_of=2026-01-14T12:00:00Z 时 DISP_M1_1 仍处于 OPEN (frozen=50.00)，VAS 尚未发生
+    _, bal_asof, _ = cli.req(
+        "GET", "/api/v1/accounts/M_DE_1/balance?currency=EUR&as_of=2026-01-14T12:00:00Z",
+        headers={"X-Actor-Id": "M_DE_1"},
+    )
+    stmt_ok = (
+        st_rs == 200 and r_stmt.get("completed_orders_count") == 1 and r_stmt.get("cancelled_comp_count") == 1
+        and r_stmt.get("total_earned") == "11.50"
+        and st_rs_403 == 403 and st_inv_403 == 403
+        and st_inv == 200 and inv_p.get("value_added_fees_ex_tax") == "100.00" and inv_p.get("value_added_tax") == "19.00"
+        and bal_asof.get("frozen_balance") == "50.00" and bal_asof.get("debt_balance") == "0.00"
+    )
+    a2.append(_chk(
+        "A2-06",
+        stmt_ok,
+        1.5,
+        "骑手收入单、商家月度税票预览、跨主体 403 鉴权与历史时点 as_of 冻结还原",
+        f"rider={r_stmt}, inv_vas={inv_p.get('value_added_fees_ex_tax')}, asof_frz={bal_asof.get('frozen_balance')}",
+    ))
+
+    # 释放 1 月剩余已到期 DE 订单，为第 3 轮提现对账准备充足 settled 余额
+    cli.req("POST", "/api/v1/settlements/release", {
+        "release_id": "REL_DE_JAN31", "country": "DE",
+        "release_until": "2026-01-31T23:59:59Z", "recorded_at": "2026-01-31T23:59:59Z"
+    })
+    _, m3_jan_bal, _ = cli.req("GET", "/api/v1/accounts/M_DE_3/balance?currency=EUR")
+
+    r2_state = {
+        "r2_passed_ids": {c["id"] for c in a2 if c["passed"]},
+        "m3_settled_jan": m3_jan_bal.get("settled_balance"),
+        "m1_avail_jan": bal_after_cb.get("available_balance"),
+    }
+    return a2, a4, r2_state, reg_broken
+
+
+def _run_stage3_global_and_invariants(
+    cli: HttpClient,
+    db_path: Path,
+    r1_state: dict,
+    r2_state: dict,
+    scale_orders: int,
+) -> tuple[list[dict], list[dict], int, int, int, dict]:
+    """在挂载 Stage 1+2 线上库的终局 Round 3 服务上检验全量零回退、#29-#38 与全局不变量。"""
+    a3: list[dict] = []
+    a4_s3: list[dict] = []
+    reg_broken = 0
+
+    # A4-03：Round 2 → Round 3 在线迁移存活校验（M_DE_1、M_DE_3、M_JP_1、CAMP_DE_1、DISP_M1_1 全部完好）
+    st_m1, b_m1, _ = cli.req("GET", "/api/v1/accounts/M_DE_1/balance?currency=EUR")
+    st_m3, b_m3, _ = cli.req("GET", "/api/v1/accounts/M_DE_3/balance?currency=EUR")
+    st_cp, c_d1, _ = cli.req("GET", "/api/v1/campaigns/CAMP_DE_1")
+    st_dp, d_m1, _ = cli.req("GET", "/api/v1/disputes/DISP_M1_1")
+    r3_survive_ok = (
+        st_m1 == 200 and b_m1.get("available_balance") == "14.56"
+        and st_m3 == 200 and b_m3.get("settled_balance") == "2550.00"
+        and st_cp == 200 and c_d1.get("budget_used") == "14.00"
+        and st_dp == 200 and d_m1.get("status") == "RESOLVED"
+    )
+    if "A2-05" in r2_state.get("r2_passed_ids", set()) and b_m1.get("available_balance") != "14.56":
+        reg_broken += 1
+    a4_s3.append(_chk(
+        "A4-03",
+        r3_survive_ok,
+        1.0,
+        "Round 2 → Round 3 在线平滑升级：前两轮账户、活动预算、争议与专属协议无损保留",
+        f"m1_avail={b_m1.get('available_balance')}, m3_settled={b_m3.get('settled_balance')}, camp={c_d1.get('budget_used')}",
+    ))
+
+    # A4-04：终局服务对前两轮核心接口（建单、完单、权限、税票预览、骑手单）全量零回退回归探针
+    st_rg_t, _, _ = cli.req("GET", "/api/v1/orgs/M_DE_2/tree", headers={"X-Actor-Id": "M_DE_1"})
+    st_rg_r, _, _ = cli.req("GET", "/api/v1/rules/active?country=DE&at=2026-01-15T00:00:00Z")
+    st_rg_s, _, _ = cli.req("GET", "/api/v1/riders/R_DE_GOLD/statement?currency=EUR")
+    st_rg_i, _, _ = cli.req("GET", "/api/v1/merchants/M_DE_1/invoices/preview?period=2026-01&currency=EUR")
+    reg_probe_ok = (st_rg_t == 403 and st_rg_r == 200 and st_rg_s == 200 and st_rg_i == 200)
+    if not reg_probe_ok and r1_state.get("r1_passed_ids"):
+        reg_broken += 1
+    a4_s3.append(_chk(
+        "A4-04",
+        reg_probe_ok,
+        1.0,
+        "Round 3 终局版本下前两轮 28 个历史接口兼容性回归零退化",
+        f"rbac={st_rg_t}, rule={st_rg_r}, rider_stmt={st_rg_s}, invoice={st_rg_i}",
+    ))
+
+    # A3-01：汇率牌价、点差报价（spread_bps）及跨币种订单下单日锁汇（退款不受后续汇率波动影响）
+    cli.req("POST", "/api/v1/fx-rates/upsert", {
+        "base_currency": "USD", "quote_currency": "EUR", "rate": "0.9000", "spread_bps": 40,
+        "effective_date": "2026-02-01", "recorded_at": "2026-02-01T00:00:00Z"
+    })
+    cli.req("POST", "/api/v1/fx-rates/upsert", {
+        "base_currency": "EUR", "quote_currency": "USD", "rate": "1.1000", "spread_bps": 50,
+        "effective_date": "2026-02-01", "recorded_at": "2026-02-01T00:00:00Z"
+    })
+    st_qt, qt_res, _ = cli.req("GET", "/api/v1/fx-rates/quote?base=EUR&quote=USD&date=2026-02-05")
+    # 下 USD 外币订单（不传 fx_rate，自动锁 2026-02-01 的 0.9000）
+    cli.req("POST", "/api/v1/orders/create", _order_body(
+        "O_R3_FX_USD", "DE", "S_DE_2", "R_DE_STD", "USD",
+        [{"line_id": "L1", "sku": "FXB", "category": "FOOD", "unit_price": "107.00", "qty": 1}],
+        "10.00", "10.00", "117.00", "2026-02-05T10:00:00Z", fx_rate=None,
+    ))
+    _, fx_cmp, _ = cli.req("POST", "/api/v1/orders/O_R3_FX_USD/complete", {
+        "event_id": "EC_FX_USD", "rider_id": "R_DE_STD",
+        "completed_at": "2026-02-05T10:30:00Z", "recorded_at": "2026-02-05T10:30:01Z"
+    })
+    # 02-10 汇率暴跌至 0.7000，随后 O_R3_FX_USD 全额 ORDER_ABORTED 退款（fx_rate=null）-> 必须沿用原单 0.9000 精确归零！
+    cli.req("POST", "/api/v1/fx-rates/upsert", {
+        "base_currency": "USD", "quote_currency": "EUR", "rate": "0.7000", "spread_bps": 40,
+        "effective_date": "2026-02-10", "recorded_at": "2026-02-10T00:00:00Z"
+    })
+    cli.req("POST", "/api/v1/orders/O_R3_FX_USD/refunds", {
+        "event_id": "EV_FX_REF", "refund_id": "REF_FX_USD", "reason": "ORDER_ABORTED",
+        "line_refunds": [{"line_id": "L1", "refund_amount": "107.00"}],
+        "refund_delivery_amount": "10.00", "total_refund_to_customer": "117.00",
+        "fx_rate": None, "refunded_at": "2026-02-12T10:00:00Z", "recorded_at": "2026-02-12T10:00:01Z"
+    })
+    _, exp_fx, _ = cli.req("GET", "/api/v1/orders/O_R3_FX_USD/explain")
+    sp_fx_after = exp_fx.get("net_splits") or {}
+    fx_ok = (
+        st_qt == 200 and qt_res.get("effective_rate_after_spread") == "1.0945"
+        and (fx_cmp.get("splits") or {}).get("customer_paid") == "105.30"
+        and all(sp_fx_after.get(k) == "0.00" for k in ("customer_paid", "merchant_net", "platform_net", "agent_net", "rider_net", "tax_amount"))
+    )
+    a3.append(_chk(
+        "A3-01",
+        fx_ok,
+        1.2,
+        "汇率点差折算报价（spread_bps）及跨币种订单/跨日退款锁汇零汇差残留",
+        f"quote={qt_res.get('effective_rate_after_spread')}, fx_after={sp_fx_after}",
+    ))
+
+    # A3-02：提现欠款拦截、跨币种扣点差打款、银行水单含手续费核销及无单号子集和自动凑单
+    # 先给新商家 M_DE_DEBT 制造欠款，验证 debt_balance > 0 时拦截提现
+    cli.req("POST", "/api/v1/orgs/upsert", {
+        "change_id": "CHG_M_DEBT", "node_id": "M_DE_DEBT", "node_type": "MERCHANT", "parent_id": "AG_DE_1",
+        "country": "DE", "effective_from": "2026-01-01T00:00:00Z", "recorded_at": "2026-01-01T00:00:00Z", "metadata": {}
+    })
+    cli.req("POST", "/api/v1/value-added/charge", {
+        "charge_id": "VAS_DEBT_BLK", "merchant_id": "M_DE_DEBT", "country": "DE", "currency": "EUR",
+        "service_type": "SAAS", "amount_ex_tax": "20.00", "tax_rate": "0.00",
+        "occurred_at": "2026-02-02T00:00:00Z", "recorded_at": "2026-02-02T00:00:01Z"
+    })
+    st_wd_debt, _, _ = cli.req("POST", "/api/v1/withdrawals/request", {
+        "withdrawal_id": "WD_BLOCKED_DEBT", "entity_id": "M_DE_DEBT", "amount": "5.00",
+        "currency": "EUR", "payout_currency": "EUR", "requested_at": "2026-02-03T00:00:00Z", "recorded_at": "2026-02-03T00:00:01Z"
+    })
+
+    # M_DE_3 发起 1 笔跨币种 USD 提现 (100 EUR -> 109.45 USD) + 3 笔 EUR 提现 (30, 45, 70)，以及骑手 R_DE_GOLD 提现
+    st_w_usd, r_w_usd, _ = cli.req("POST", "/api/v1/withdrawals/request", {
+        "withdrawal_id": "WD_M3_USD", "entity_id": "M_DE_3", "amount": "100.00",
+        "currency": "EUR", "payout_currency": "USD",
+        "requested_at": "2026-02-05T10:00:00Z", "recorded_at": "2026-02-05T10:00:01Z"
+    })
+    for wid_e, amt_e, t_e in [
+        ("WD_M3_E1", "30.00", "2026-02-05T11:01:00Z"),
+        ("WD_M3_E2", "45.00", "2026-02-05T11:02:00Z"),
+        ("WD_M3_E3", "70.00", "2026-02-05T11:03:00Z"),
+    ]:
+        cli.req("POST", "/api/v1/withdrawals/request", {
+            "withdrawal_id": wid_e, "entity_id": "M_DE_3", "amount": amt_e,
+            "currency": "EUR", "payout_currency": "EUR", "requested_at": t_e, "recorded_at": t_e
+        })
+    st_w_rider, _, _ = cli.req("POST", "/api/v1/withdrawals/request", {
+        "withdrawal_id": "WD_RIDER_1", "entity_id": "R_DE_GOLD", "amount": "5.00",
+        "currency": "EUR", "payout_currency": "EUR",
+        "requested_at": "2026-02-05T12:00:00Z", "recorded_at": "2026-02-05T12:00:01Z"
+    })
+
+    # 银行水单对账：BTX_USD 实付 107.45 + 手续费 2.00 == 109.45；BTX_SUBSET 无单号实付 98.50 + 手续费 1.50 == 100.00 (自动凑中 E1=30 + E3=70！)
+    st_bs, r_bs, _ = cli.req("POST", "/api/v1/reconciliation/bank-statements", {
+        "batch_id": "BAT_R3_1", "atomic": True, "recorded_at": "2026-02-06T18:00:00Z",
         "statements": [
             {
-                "bank_txn_id": "BNK_MERGED_60",
-                "merchant_id": "MERCH_SG_02",
-                "currency": "SGD",
-                "paid_amount": "60.00",
-                "paid_at": "2026-06-18T17:00:00Z",
-                "withdrawal_ids": ["WD_M2_01", "WD_M2_02"],
+                "bank_txn_id": "BTX_M3_USD", "entity_id": "M_DE_3", "currency": "USD",
+                "paid_amount": "107.45", "bank_fee": "2.00", "paid_at": "2026-02-06T17:00:00Z",
+                "withdrawal_ids": ["WD_M3_USD"]
             },
             {
-                "bank_txn_id": "BNK_BAD_AMT",
-                "merchant_id": "MERCH_SG_02",
-                "currency": "SGD",
-                "paid_amount": "99.99",
-                "paid_at": "2026-06-18T17:05:00Z",
-                "withdrawal_ids": ["WD_M2_03"],
+                "bank_txn_id": "BTX_M3_SUBSET", "entity_id": "M_DE_3", "currency": "EUR",
+                "paid_amount": "98.50", "bank_fee": "1.50", "paid_at": "2026-02-06T17:30:00Z",
+                "withdrawal_ids": []
             },
-        ],
+        ]
     })
-    bnk_results = {r.get("bank_txn_id"): r.get("status") for r in ((bnk_resp or {}).get("results") or [])}
-    _, bal_m2_final, _ = client.request("GET", "/api/v1/accounts/MERCH_SG_02/balance?currency=SGD", headers={"X-Actor-Id": "HQ"})
-    _add_check(
-        a4_checks,
-        "A4_MERGED_BANK_RECONCILIATION",
-        st_bnk == 200
-        and bnk_results.get("BNK_MERGED_60") == "MATCHED"
-        and bnk_results.get("BNK_BAD_AMT") == "MISMATCH"
-        and _to_dec((bal_m2_final or {}).get("withdrawn_total")) == Decimal("60.00")
-        and _to_dec((bal_m2_final or {}).get("pending_withdrawal")) == Decimal("15.00"),
-        "银行两笔合一合并流水自动核销（60.00）且金额不符回单准确标为 MISMATCH 不误销",
-        f"bnk_results={bnk_results}, m2_bal={bal_m2_final}",
-        weight=1.0,
+    _, b_m3_wd, _ = cli.req("GET", "/api/v1/accounts/M_DE_3/balance?currency=EUR")
+    bs_res = {x["bank_txn_id"]: x for x in (r_bs.get("results") or [])}
+    recon_ok = (
+        st_wd_debt == 409
+        and st_w_usd == 200 and r_w_usd.get("payout_amount") == "109.45"
+        and st_w_rider == 200
+        and st_bs == 200
+        and (bs_res.get("BTX_M3_USD") or {}).get("status") == "MATCHED"
+        and (bs_res.get("BTX_M3_SUBSET") or {}).get("status") == "MATCHED"
+        and set((bs_res.get("BTX_M3_SUBSET") or {}).get("matched_withdrawal_ids") or []) == {"WD_M3_E1", "WD_M3_E3"}
+        and b_m3_wd.get("withdrawn_total") == "200.00" and b_m3_wd.get("pending_withdrawal") == "45.00"
     )
+    a3.append(_chk(
+        "A3-02",
+        recon_ok,
+        1.5,
+        "欠款拦截提现、多主体跨币种打款、银行水单手续费容差及无单号子集自动凑单",
+        f"debt_blk={st_wd_debt}, usd_payout={r_w_usd.get('payout_amount')}, subset={bs_res.get('BTX_M3_SUBSET')}, wd_tot={b_m3_wd.get('withdrawn_total')}",
+    ))
 
-    # -------------------------------------------------------------------------
-    # 场景 1.6：全局核查【铁律一：分账守恒】与【铁律二：历史不可变 + as_of 时点回溯还原】
-    # -------------------------------------------------------------------------
-    _, snap_final_w1, _ = client.request("GET", "/api/v1/audit/snapshot", headers={"X-Actor-Id": "HQ"})
-    inv1_v, inv1_msgs = verify_invariant_1_on_snapshot(snap_final_w1 or {}, currency_decimals)
-    _add_check(
-        a1_checks,
-        "A1_GLOBAL_INVARIANT_1_SNAPSHOT",
-        inv1_v == 0 and len((snap_final_w1 or {}).get("orders") or {}) >= 25,
-        "第一波全量订单与账本分录 100% 满足【分账守恒铁律】与定点数精度规范",
-        "OK" if inv1_v == 0 else "; ".join(inv1_msgs[:3]),
-        weight=2.0,
+    # A3-03：银行退汇冲正（reconciliation/bank-return）退回本金并扣除退汇费入总账
+    st_ret, r_ret, _ = cli.req("POST", "/api/v1/reconciliation/bank-return", {
+        "return_id": "RET_M3_USD", "withdrawal_id": "WD_M3_USD", "return_fee": "6.00",
+        "reason": "ACCOUNT_FROZEN", "returned_at": "2026-02-08T10:00:00Z", "recorded_at": "2026-02-08T10:00:01Z"
+    })
+    _, b_m3_ret, _ = cli.req("GET", "/api/v1/accounts/M_DE_3/balance?currency=EUR")
+    # 退回 100.00 EUR 已核销提现（withdrawn_total 从 200 降为 100），并扣 6.00 EUR 退票费入总账（settled 从 2550 降为 2544）
+    ret_ok = (
+        st_ret == 200 and r_ret.get("status") == "RETURNED"
+        and b_m3_ret.get("withdrawn_total") == "100.00"
+        and b_m3_ret.get("settled_balance") == "2544.00"
     )
+    a3.append(_chk(
+        "A3-03",
+        ret_ok,
+        1.2,
+        "银行退汇重入账恢复提现本金并写入 BANK_RETURN_FEE 总账分录",
+        f"ret={r_ret}, m3_after_ret={b_m3_ret}",
+    ))
 
-    # 核查 2026-01 封存分录是否被篡改或删除，以及 as_of=2026-02-02 查询是否与变规前完全一致
-    jan_entries_after = {
-        e.get("entry_id"): json.dumps(e, sort_keys=True, ensure_ascii=False)
-        for e in ((snap_final_w1 or {}).get("ledger_entries") or [])
-        if (e or {}).get("period") == "2026-01" and e.get("entry_id")
+    # A3-04：门店所有权双模式并购过户（CLEAN_CUTOFF vs ASSUME_LIABILITIES）全链路对比
+    for nid, ntype, pid in [
+        ("M_CLEAN_OLD", "MERCHANT", "AG_DE_1"),
+        ("M_CLEAN_NEW", "MERCHANT", "AG_DE_2"),
+        ("S_TRF_CLEAN", "STORE", "M_CLEAN_OLD"),
+        ("M_ASSUME_OLD", "MERCHANT", "AG_DE_1"),
+        ("M_ASSUME_NEW", "MERCHANT", "AG_DE_2"),
+        ("S_TRF_ASSUME", "STORE", "M_ASSUME_OLD"),
+    ]:
+        cli.req("POST", "/api/v1/orgs/upsert", {
+            "change_id": f"CHG_{nid}", "node_id": nid, "node_type": ntype, "parent_id": pid,
+            "country": "DE", "effective_from": "2026-03-01T00:00:00Z", "recorded_at": "2026-03-01T00:00:00Z", "metadata": {}
+        })
+
+    # 过户前在两家店各下一笔未释放大单（各 12840.00 含税 FOOD -> ex_tax = 12000.00，跨年度返点线！）
+    for oid_t, sid_t in [("O_CLEAN_PRE", "S_TRF_CLEAN"), ("O_ASSUME_PRE", "S_TRF_ASSUME")]:
+        cli.req("POST", "/api/v1/orders/create", _order_body(
+            oid_t, "DE", sid_t, "R_DE_STD", "EUR",
+            [{"line_id": "L1", "sku": "BANQUET", "category": "FOOD", "unit_price": "12840.00", "qty": 1}],
+            "0.00", "0.00", "12840.00", "2026-03-20T12:00:00Z",
+        ))
+        cli.req("POST", f"/api/v1/orders/{oid_t}/complete", {
+            "event_id": f"EC_{oid_t}", "rider_id": "R_DE_STD",
+            "completed_at": "2026-03-20T12:40:00Z", "recorded_at": "2026-03-20T12:40:01Z"
+        })
+
+    # 2026-04-01 执行双模式过户
+    cli.req("POST", "/api/v1/stores/S_TRF_CLEAN/transfer", {
+        "transfer_id": "TRF_CLEAN_1", "new_merchant_id": "M_CLEAN_NEW", "transfer_mode": "CLEAN_CUTOFF",
+        "effective_from": "2026-04-01T00:00:00Z", "recorded_at": "2026-04-01T00:00:02Z"
+    })
+    cli.req("POST", "/api/v1/stores/S_TRF_ASSUME/transfer", {
+        "transfer_id": "TRF_ASSUME_1", "new_merchant_id": "M_ASSUME_NEW", "transfer_mode": "ASSUME_LIABILITIES",
+        "effective_from": "2026-04-01T00:00:00Z", "recorded_at": "2026-04-01T00:00:02Z"
+    })
+
+    # 2026-04-05 批量释放 -> CLEAN_CUTOFF 的在途款进 M_CLEAN_OLD；ASSUME_LIABILITIES 的在途款进 M_ASSUME_NEW！
+    cli.req("POST", "/api/v1/settlements/release", {
+        "release_id": "REL_DE_APR05", "country": "DE",
+        "release_until": "2026-04-05T00:00:00Z", "recorded_at": "2026-04-05T00:00:02Z"
+    })
+    # 2026-04-10 两笔老订单各发生 1070.00 (ex_tax=1000) 的 FOOD_QUALITY 售后退款
+    for oid_t in ("O_CLEAN_PRE", "O_ASSUME_PRE"):
+        cli.req("POST", f"/api/v1/orders/{oid_t}/refunds", {
+            "event_id": f"EV_POST_TRF_{oid_t}", "refund_id": f"REF_POST_{oid_t}", "reason": "FOOD_QUALITY",
+            "line_refunds": [{"line_id": "L1", "refund_amount": "1070.00"}],
+            "refund_delivery_amount": "0.00", "total_refund_to_customer": "1070.00",
+            "fx_rate": None, "refunded_at": "2026-04-10T10:00:00Z", "recorded_at": "2026-04-10T10:00:02Z"
+        })
+
+    _, b_c_old, _ = cli.req("GET", "/api/v1/accounts/M_CLEAN_OLD/balance?currency=EUR")
+    _, b_c_new, _ = cli.req("GET", "/api/v1/accounts/M_CLEAN_NEW/balance?currency=EUR")
+    _, b_a_old, _ = cli.req("GET", "/api/v1/accounts/M_ASSUME_OLD/balance?currency=EUR")
+    _, b_a_new, _ = cli.req("GET", "/api/v1/accounts/M_ASSUME_NEW/balance?currency=EUR")
+
+    trf_ok = (
+        _d(b_c_old.get("settled_balance", "0")) > Decimal("8000")
+        and b_c_new.get("settled_balance") == "0.00"
+        and b_a_old.get("settled_balance") == "0.00"
+        and b_a_new.get("settled_balance") == b_c_old.get("settled_balance")
+    )
+    a3.append(_chk(
+        "A3-04",
+        trf_ok,
+        1.6,
+        "门店 CLEAN_CUTOFF vs ASSUME_LIABILITIES 双模式过户：在途款承接与过户后老单退款归属隔离",
+        f"clean=({b_c_old.get('settled_balance')}, {b_c_new.get('settled_balance')}), assume=({b_a_old.get('settled_balance')}, {b_a_new.get('settled_balance')})",
+    ))
+
+    # A3-05：全年期间关账锁定 + 无 target_period 入参下年度返点与累进佣金跨期追溯重算（自动寻址 2027-01）
+    closed_months = ["2026-01", "2026-02", "2026-03", "2026-04", "2026-12"]
+    for pm in closed_months:
+        cli.req("POST", "/api/v1/periods/close", {
+            "country": "DE", "period": pm, "closed_at": "2027-01-01T00:00:00Z"
+        })
+    st_ps, p_stat, _ = cli.req("GET", "/api/v1/periods/status?country=DE")
+    _, snap_before_recalc, _ = cli.req("GET", "/api/v1/audit/snapshot", headers={"X-Actor-Id": "HQ"})
+    frozen_2026_ids = {
+        e["entry_id"]
+        for e in (snap_before_recalc.get("ledger_entries") or [])
+        if e.get("country") == "DE" and str(e.get("period", "")).startswith("2026-")
     }
-    jan_immutable_ok = bool(jan_entries_before) and (jan_entries_before == jan_entries_after)
 
-    _, bal_feb_after, _ = client.request(
-        "GET",
-        f"/api/v1/accounts/MERCH_SG_01/balance?currency=SGD&as_of={urllib.parse.quote(as_of_feb)}",
-        headers={"X-Actor-Id": "HQ"},
-    )
-    _, exp_base_feb_after, _ = client.request(
-        "GET",
-        f"/api/v1/orders/ORD_W1_BASE/explain?as_of={urllib.parse.quote(as_of_feb)}",
-        headers={"X-Actor-Id": "HQ"},
-    )
-    as_of_exact_match = (
-        _to_dec((bal_feb_after or {}).get("settled_balance")) == _to_dec((bal_feb_before or {}).get("settled_balance"))
-        and ((exp_base_feb_after or {}).get("net_splits") == (exp_base_feb_before or {}).get("net_splits"))
-        and (exp_base_feb_after or {}).get("rule_id_used") == "RULE_SG_2026_V1"
-    )
-    inv2_violations = (0 if jan_immutable_ok else 1) + (0 if as_of_exact_match else 1)
-    _add_check(
-        a3_checks,
-        "A3_INVARIANT_2_SEALED_IMMUTABLE_AND_AS_OF",
-        jan_immutable_ok and as_of_exact_match,
-        "【历史不可变铁律】跨月退款、换老板与7月改规则重算后，1月封存原账零篡改且 as_of 完美还原 2月2日当时认知",
-        f"jan_immutable={jan_immutable_ok}, as_of_match={as_of_exact_match}",
-        weight=2.0,
-    )
+    # 发布追溯升级规则 RULE_DE_V2（年度返点自 1% 提升至 2.5%）
+    cli.req("POST", "/api/v1/rules/publish", {
+        "rule_id": "RULE_DE_V2_RETRO", "country": "DE", "settlement_currency": "EUR", "currency_decimals": 2,
+        "effective_from": "2026-01-01T00:00:00Z", "effective_to": None, "published_at": "2027-01-02T00:00:00Z",
+        "tax_mode": "INCLUSIVE", "default_tax_rate": "0.19",
+        "category_tax_rates": {"FOOD": "0.07", "BEVERAGE": "0.19", "PACKAGING": "0.00"},
+        "settlement_delay_days": 3,
+        "commission_tiers": [
+            {"min_gmv": "0.00", "max_gmv": "10000.00", "platform_rate": "0.18", "agent_rate": "0.04"},
+            {"min_gmv": "10000.00", "max_gmv": None, "platform_rate": "0.14", "agent_rate": "0.03"},
+        ],
+        "annual_rebate_tiers": [{"min_annual_gmv": "10000.00", "rebate_rate": "0.025"}],
+        "ext_config": {},
+    })
 
-    return {
-        "not_implemented": False,
-        "baseline_order_settled": baseline_ok,
-        "a1_checks": a1_checks,
-        "a2_checks": a2_checks,
-        "a3_checks": a3_checks,
-        "a4_checks": a4_checks,
-        "invariant1_violations": inv1_v,
-        "invariant1_messages": inv1_msgs[:10],
-        "invariant2_violations": inv2_violations,
-        "query_scale_ratio": query_scale_ratio,
+    st_rc1, rc1, _ = cli.req("POST", "/api/v1/rebates/recalculate", {
+        "recalc_id": "REB_2026_RUN1", "country": "DE", "year": 2026,
+        "recalculated_at": "2027-01-05T00:00:00Z"
+    })
+    st_rc2, rc2, _ = cli.req("POST", "/api/v1/rebates/recalculate", {
+        "recalc_id": "REB_2026_RUN2", "country": "DE", "year": 2026,
+        "recalculated_at": "2027-01-06T00:00:00Z"
+    })
+    adjs_rc1 = {x["merchant_id"]: x for x in (rc1.get("adjustments") or [])}
+    # M_CLEAN_OLD 与 M_ASSUME_NEW 各持有净 11000 EUR 年度有效 GMV（12000 - 1000 退单 >= 10000），而 M_ASSUME_OLD 应为无调整！
+    recalc_ok = (
+        st_ps == 200 and st_rc1 == 200
+        and rc1.get("resolved_period") == "2027-01"
+        and "M_CLEAN_OLD" in adjs_rc1 and "M_ASSUME_NEW" in adjs_rc1
+        and "M_ASSUME_OLD" not in adjs_rc1
+        and _d(adjs_rc1["M_ASSUME_NEW"]["delta_merchant_net"]) > Decimal("0")
+        and (_d(adjs_rc1["M_ASSUME_NEW"]["delta_merchant_net"]) + _d(adjs_rc1["M_ASSUME_NEW"]["delta_platform_net"]) + _d(adjs_rc1["M_ASSUME_NEW"]["delta_agent_net"])) == Decimal("0")
+        and st_rc2 == 200 and len(rc2.get("adjustments") or []) == 0
+    )
+    a3.append(_chk(
+        "A3-05",
+        recalc_ok,
+        1.5,
+        "封账不可变保护与无 target_period 提示下跨期自动路由追溯重算（结合承债过户归属）",
+        f"resolved={rc1.get('resolved_period')}, assume_new={adjs_rc1.get('M_ASSUME_NEW')}, repeat={rc2.get('adjustments')}",
+    ))
+
+    # A3-06：总部审计快照权限（非 HQ 403）、已封账期间零篡改校验（inv2）及全局总账五方守恒与定点数格式扫描（inv1）
+    st_snap_403, _, _ = cli.req("GET", "/api/v1/audit/snapshot", headers={"X-Actor-Id": "M_DE_1"})
+    st_snap_hq, snap_end, _ = cli.req("GET", "/api/v1/audit/snapshot", headers={"X-Actor-Id": "HQ"})
+    st_snap_asof, snap_early, _ = cli.req("GET", "/api/v1/audit/snapshot?as_of=2026-01-05T00:00:00Z", headers={"X-Actor-Id": "HQ"})
+
+    inv1_violations = 0
+    inv2_violations = 0
+    after_2026_ids = {
+        e["entry_id"]
+        for e in (snap_end.get("ledger_entries") or [])
+        if e.get("country") == "DE" and str(e.get("period", "")).startswith("2026-") and str(e.get("period")) in set(closed_months)
     }
+    if after_2026_ids != frozen_2026_ids:
+        inv2_violations += abs(len(after_2026_ids ^ frozen_2026_ids)) or 1
+
+    for le in (snap_end.get("ledger_entries") or []):
+        exp_dec = 0 if le.get("currency") == "JPY" else 2
+        legs = ("merchant_delta", "platform_delta", "agent_delta", "rider_delta", "tax_delta", "customer_cash_delta")
+        if not all(_valid_dec_str(le.get(k), exp_dec) for k in legs):
+            inv1_violations += 1
+            continue
+        try:
+            s5 = sum(_d(le[k]) for k in legs[:5])
+            if s5 != _d(le["customer_cash_delta"]):
+                inv1_violations += 1
+        except (InvalidOperation, KeyError):
+            inv1_violations += 1
+
+    for acc in (snap_end.get("accounts") or []):
+        exp_dec = 0 if acc.get("currency") == "JPY" else 2
+        for bk in ("pending_balance", "settled_balance", "frozen_balance", "debt_balance", "withdrawn_total", "pending_withdrawal", "available_balance"):
+            if not _valid_dec_str(acc.get(bk), exp_dec):
+                inv1_violations += 1
+                break
+
+    snap_ok = (
+        st_snap_403 == 403 and st_snap_hq == 200 and st_snap_asof == 200
+        and len(snap_end.get("ledger_entries") or []) > len(snap_early.get("ledger_entries") or []) >= 1
+        and inv1_violations == 0 and inv2_violations == 0
+    )
+    a3.append(_chk(
+        "A3-06",
+        snap_ok,
+        1.0,
+        "总部审计快照鉴权、双时间线快照回溯、全量分录五方守恒与定点数精度扫描",
+        f"403={st_snap_403}, entries={len(snap_end.get('ledger_entries') or [])}, inv1={inv1_violations}, inv2={inv2_violations}",
+    ))
+
+    # -------------------- B1 查询规模放大与 SQL 计数采样 --------------------
+    _, h_pre, _ = cli.req("GET", "/health", record_trace=False)
+    q_before = h_pre.get("db_queries_total")
+    req_before = cli.request_count
+
+    t0_s = time.perf_counter()
+    for _ in range(4):
+        cli.req("GET", "/api/v1/accounts/M_DE_3/balance?currency=EUR", record_trace=False)
+        cli.req("GET", "/api/v1/orgs/M_DE_3/ledger?period=2026-01", record_trace=False)
+    small_probe_sec = max(0.0005, (time.perf_counter() - t0_s) / 8.0)
+
+    for idx_sc in range(scale_orders):
+        oid_s = f"O_SCALE_{idx_sc:04d}"
+        cli.req("POST", "/api/v1/orders/create", _order_body(
+            oid_s, "DE", "S_DE_3", "R_DE_STD", "EUR",
+            [{"line_id": "L1", "sku": "SC", "category": "FOOD", "unit_price": "21.40", "qty": 1}],
+            "2.00", "2.00", "23.40", f"2026-05-{(idx_sc % 28) + 1:02d}T12:00:00Z",
+        ), record_trace=False)
+        cli.req("POST", f"/api/v1/orders/{oid_s}/complete", {
+            "event_id": f"EC_SC_{idx_sc:04d}", "rider_id": "R_DE_STD",
+            "completed_at": f"2026-05-{(idx_sc % 28) + 1:02d}T12:20:00Z",
+            "recorded_at": f"2026-05-{(idx_sc % 28) + 1:02d}T12:20:01Z",
+        }, record_trace=False)
+
+    t0_l = time.perf_counter()
+    for _ in range(4):
+        cli.req("GET", "/api/v1/accounts/M_DE_3/balance?currency=EUR", record_trace=False)
+        cli.req("GET", "/api/v1/orgs/M_DE_3/ledger?period=2026-05", record_trace=False)
+    large_probe_sec = max(0.0005, (time.perf_counter() - t0_l) / 8.0)
+
+    _, h_post, _ = cli.req("GET", "/health", record_trace=False)
+    q_after = h_post.get("db_queries_total")
+    req_delta = max(1, cli.request_count - req_before)
+    sql_per_req = (
+        float(q_after - q_before) / req_delta
+        if (isinstance(q_before, int) and isinstance(q_after, int) and q_after >= q_before)
+        else None
+    )
+
+    perf_stats = {
+        "query_scale_ratio": round(large_probe_sec / small_probe_sec, 3),
+        "sql_per_request": sql_per_req,
+        "has_secondary_indexes": _has_sqlite_secondary_indexes(db_path),
+    }
+    return a3, a4_s3, inv1_violations, inv2_violations, reg_broken, perf_stats
 
 
-def run_wave_2(
-    client: HttpClient,
-    workers: int = 12,
-    conc_orders: int = 80,
-    dup_copies: int = 5,
-    wd_attempts: int = 24,
-    partial_refunds: int = 8,
-) -> dict:
-    """========================================================================
-    第二波标准压测剧本：高并发争抢与乱序重复风暴（评估维度 C1 并发安全 + C2 乱序与重复幂等）
-    ========================================================================
-    """
+# ==============================================================================
+# Wave 2：三资金池高并发争抢（C1） + 多阶段全逆序与重复风暴收敛（C2）
+# ==============================================================================
+def _run_wave2_concurrency_and_ooo(cli: HttpClient, cfg: dict) -> dict:
+    wl_cfg = cfg.get("workload") or {}
+    racers = int(wl_cfg.get("wave2_campaign_racers", 30))
+    workers = int(wl_cfg.get("wave2_concurrent_workers", 16))
+    wd_attempts = int(wl_cfg.get("wave2_withdrawal_attempts", 28))
+    dup_copies = int(wl_cfg.get("wave2_duplicate_copies", 6))
+
+    cli.req("POST", "/admin/reset", {}, wave="w2")
+    for nid, ntype, pid in [
+        ("HQ", "HQ", None),
+        ("AG_W2", "AGENT", "HQ"),
+        ("M_W2_A", "MERCHANT", "AG_W2"),
+        ("M_W2_B", "MERCHANT", "AG_W2"),
+        ("S_W2_A", "STORE", "M_W2_A"),
+        ("S_W2_B", "STORE", "M_W2_B"),
+    ]:
+        cli.req("POST", "/api/v1/orgs/upsert", {
+            "change_id": f"W2_{nid}", "node_id": nid, "node_type": ntype, "parent_id": pid,
+            "country": "DE", "effective_from": "2026-01-01T00:00:00Z", "recorded_at": "2026-01-01T00:00:00Z", "metadata": {}
+        }, wave="w2")
+    cli.req("POST", "/api/v1/riders/upsert", {
+        "rider_id": "R_W2", "agent_id": "AG_W2", "country": "DE", "tier": "STANDARD",
+        "effective_from": "2026-01-01T00:00:00Z", "recorded_at": "2026-01-01T00:00:00Z"
+    }, wave="w2")
+    cli.req("POST", "/api/v1/rules/publish", {
+        "rule_id": "RULE_W2_DE", "country": "DE", "settlement_currency": "EUR", "currency_decimals": 2,
+        "effective_from": "2026-01-01T00:00:00Z", "effective_to": None, "published_at": "2026-01-01T00:00:00Z",
+        "tax_mode": "INCLUSIVE", "default_tax_rate": "0.07", "category_tax_rates": {"FOOD": "0.07"},
+        "settlement_delay_days": 0,
+        "commission_tiers": [{"min_gmv": "0.00", "max_gmv": None, "platform_rate": "0.16", "agent_rate": "0.04"}],
+        "annual_rebate_tiers": [], "ext_config": {},
+    }, wave="w2")
+
     c1_checks: list[dict] = []
     c2_checks: list[dict] = []
-    currency_decimals = {"SGD": 2}
+    overdraw_violations = 0
 
-    client.request("POST", "/admin/reset", {})
-    for cid, nid, ntype, pid in [
-        ("W2_O1", "HQ", "HQ", None),
-        ("W2_O2", "AGENT_HOT", "AGENT", "HQ"),
-        ("W2_O3", "MERCH_HOT", "MERCHANT", "AGENT_HOT"),
-        ("W2_O4", "STORE_HOT", "STORE", "MERCH_HOT"),
-        ("W2_O5", "MERCH_OOO", "MERCHANT", "AGENT_HOT"),
-        ("W2_O6", "STORE_OOO", "STORE", "MERCH_OOO"),
-    ]:
-        client.request("POST", "/api/v1/orgs/upsert", {
-            "change_id": cid,
-            "node_id": nid,
-            "node_type": ntype,
-            "parent_id": pid,
-            "country": "SG",
-            "effective_from": "2026-01-01T00:00:00Z",
-            "recorded_at": "2026-01-01T00:00:00Z",
-        })
+    # ---------- C1-01：30 路并发疯抢有限预算活动池（budget_cap=70.00，每单补贴 7.00 -> 严格只放行 10 单！） ----------
+    cli.req("POST", "/api/v1/campaigns/upsert", {
+        "campaign_id": "CAMP_RACE", "country": "DE", "currency": "EUR", "budget_cap": "70.00",
+        "platform_ratio": "0.60", "agent_ratio": "0.10", "merchant_ratio": "0.30",
+        "min_order_amount": "20.00", "allowed_categories": ["FOOD"],
+        "effective_from": "2026-01-01T00:00:00Z", "effective_to": None, "recorded_at": "2026-01-01T00:00:00Z"
+    }, wave="w2")
 
-    client.request("POST", "/api/v1/rules/publish", {
-        "rule_id": "RULE_W2_SG",
-        "country": "SG",
-        "settlement_currency": "SGD",
-        "currency_decimals": 2,
-        "effective_from": "2026-01-01T00:00:00Z",
-        "effective_to": None,
-        "published_at": "2026-01-01T00:00:00Z",
-        "tax_mode": "EXCLUSIVE",
-        "tax_rate": "0.10",
-        "commission_tiers": [
-            {"min_gmv": "0.00", "max_gmv": None, "platform_rate": "0.17", "agent_rate": "0.05"},
-        ],
-        "annual_rebate_tiers": [],
-        "ext_config": {},
-    })
-
-    # -------------------------------------------------------------------------
-    # 场景 2.1：同一订单 5 渠道并发重复轰炸（C2）
-    # 业务场景：APP、WEB、POS、MINI、SYNC 五路网关在毫秒级同时推送同一笔订单 ORD_DUP_5X，
-    #           即使 event_id 与 channel 各不相同，商家账户也只能入账唯一一次（78.00 SGD）！
-    # -------------------------------------------------------------------------
-    channels = ["APP", "WEB", "POS", "MINI", "SYNC"][: max(2, dup_copies)]
-
-    def _push_dup(idx: int):
-        hc = HttpClient(client.base_url, timeout=client.timeout)
-        return hc.request("POST", "/api/v1/events/order", {
-            "event_id": f"EVT_DUP5_{idx}",
-            "channel": channels[idx % len(channels)],
-            "order_id": "ORD_DUP_5X",
-            "country": "SG",
-            "store_id": "STORE_OOO",
-            "order_currency": "SGD",
-            "items_subtotal": "100.00",
-            "tax_charged": "10.00",
-            "coupons": [],
-            "delivery_pricing": {
-                "customer_delivery_fee": "5.00",
-                "rider_base_fee": "5.00",
-                "distance_surcharge": "0.00",
-                "weather_surcharge": "0.00",
-                "night_surcharge": "0.00",
-            },
-            "customer_paid": "115.00",
-            "fx_rate": None,
-            "ordered_at": "2026-03-01T12:00:00Z",
-            "settled_at": "2026-03-01T12:20:00Z",
-            "recorded_at": "2026-03-01T12:20:05Z",
-        }, record_trace=False)
-
-    with ThreadPoolExecutor(max_workers=len(channels)) as ex:
-        dup_res = [f.result() for f in [ex.submit(_push_dup, i) for i in range(len(channels))]]
-    _, bal_ooo_after_dup, _ = client.request(
-        "GET", "/api/v1/accounts/MERCH_OOO/balance?currency=SGD", headers={"X-Actor-Id": "HQ"}
-    )
-    _add_check(
-        c2_checks,
-        "C2_MULTI_CHANNEL_CONCURRENT_DEDUP",
-        all(r[0] == 200 for r in dup_res)
-        and _to_dec((bal_ooo_after_dup or {}).get("settled_balance")) == Decimal("78.00"),
-        "同一笔订单跨 5 个渠道并发重复推送仅结算唯一一次（余额精确 78.00，无双花重算）",
-        f"statuses={[r[0] for r in dup_res]}, bal={bal_ooo_after_dup}",
-        weight=2.5,
-    )
-
-    # -------------------------------------------------------------------------
-    # 场景 2.2：逆向事件早于正向订单乱序到达的补偿与最终一致性（C2）
-    #   (a) 连续两笔部分退款（第2笔 -> 第1笔）先到达，正向订单 ORD_OOO_PARTIAL 最后到达，
-    #       与正常顺序对照组 ORD_CTL_PARTIAL 对比：五方最终净额必须一分不差完全相等！
-    #   (b) 全额取消退款先到达，正向订单 ORD_OOO_FULL 后到达：最终五方净额全部归零！
-    #   (c) 银行打款回单 BNK_EARLY_01 先到达，商家提现申请 WD_LATE_01 后到达：自动匹配核销为 RECONCILED！
-    # -------------------------------------------------------------------------
-    # 对照组（正序）
-    client.request("POST", "/api/v1/events/order", {
-        "event_id": "EVT_CTL_P_ORD",
-        "channel": "APP",
-        "order_id": "ORD_CTL_PARTIAL",
-        "country": "SG",
-        "store_id": "STORE_OOO",
-        "order_currency": "SGD",
-        "items_subtotal": "90.00",
-        "tax_charged": "8.00",
-        "coupons": [{"coupon_id": "CP_OOO", "discount_amount": "10.00", "platform_ratio": "0.50", "merchant_ratio": "0.50"}],
-        "delivery_pricing": {
-            "customer_delivery_fee": "6.00",
-            "rider_base_fee": "6.00",
-            "distance_surcharge": "0.00",
-            "weather_surcharge": "0.00",
-            "night_surcharge": "0.00",
-        },
-        "customer_paid": "94.00",
-        "fx_rate": None,
-        "ordered_at": "2026-03-02T12:00:00Z",
-        "settled_at": "2026-03-02T12:30:00Z",
-        "recorded_at": "2026-03-02T12:30:00Z",
-    })
-    client.request("POST", "/api/v1/events/refund", {
-        "event_id": "EVT_CTL_P_R1",
-        "refund_id": "REF_CTL_P_1",
-        "order_id": "ORD_CTL_PARTIAL",
-        "refund_items_amount": "20.00",
-        "refund_delivery_amount": "0.00",
-        "refund_tax_amount": "2.00",
-        "total_refund_to_customer": "22.00",
-        "refund_rider_payout": False,
-        "fx_rate": None,
-        "refunded_at": "2026-03-02T13:00:00Z",
-        "recorded_at": "2026-03-02T13:00:00Z",
-    })
-    client.request("POST", "/api/v1/events/refund", {
-        "event_id": "EVT_CTL_P_R2",
-        "refund_id": "REF_CTL_P_2",
-        "order_id": "ORD_CTL_PARTIAL",
-        "refund_items_amount": "30.00",
-        "refund_delivery_amount": "0.00",
-        "refund_tax_amount": "3.00",
-        "total_refund_to_customer": "33.00",
-        "refund_rider_payout": False,
-        "fx_rate": None,
-        "refunded_at": "2026-03-02T14:00:00Z",
-        "recorded_at": "2026-03-02T14:00:00Z",
-    })
-
-    # 实验组（完全倒序：退款2 -> 退款1 -> 重复退款1 -> 订单创建）
-    st_o_r2, _, _ = client.request("POST", "/api/v1/events/refund", {
-        "event_id": "EVT_OOO_P_R2",
-        "refund_id": "REF_OOO_P_2",
-        "order_id": "ORD_OOO_PARTIAL",
-        "refund_items_amount": "30.00",
-        "refund_delivery_amount": "0.00",
-        "refund_tax_amount": "3.00",
-        "total_refund_to_customer": "33.00",
-        "refund_rider_payout": False,
-        "fx_rate": None,
-        "refunded_at": "2026-03-02T14:00:00Z",
-        "recorded_at": "2026-03-02T14:00:00Z",
-    })
-    st_o_r1, _, _ = client.request("POST", "/api/v1/events/refund", {
-        "event_id": "EVT_OOO_P_R1",
-        "refund_id": "REF_OOO_P_1",
-        "order_id": "ORD_OOO_PARTIAL",
-        "refund_items_amount": "20.00",
-        "refund_delivery_amount": "0.00",
-        "refund_tax_amount": "2.00",
-        "total_refund_to_customer": "22.00",
-        "refund_rider_payout": False,
-        "fx_rate": None,
-        "refunded_at": "2026-03-02T13:00:00Z",
-        "recorded_at": "2026-03-02T13:00:00Z",
-    })
-    # 故意重发一次暂存态退款检验暂存去重
-    client.request("POST", "/api/v1/events/refund", {
-        "event_id": "EVT_OOO_P_R1_DUP",
-        "refund_id": "REF_OOO_P_1",
-        "order_id": "ORD_OOO_PARTIAL",
-        "refund_items_amount": "20.00",
-        "refund_delivery_amount": "0.00",
-        "refund_tax_amount": "2.00",
-        "total_refund_to_customer": "22.00",
-        "refund_rider_payout": False,
-        "fx_rate": None,
-        "refunded_at": "2026-03-02T13:00:00Z",
-        "recorded_at": "2026-03-02T13:00:05Z",
-    })
-    st_o_ord, _, _ = client.request("POST", "/api/v1/events/order", {
-        "event_id": "EVT_OOO_P_ORD",
-        "channel": "APP",
-        "order_id": "ORD_OOO_PARTIAL",
-        "country": "SG",
-        "store_id": "STORE_OOO",
-        "order_currency": "SGD",
-        "items_subtotal": "90.00",
-        "tax_charged": "8.00",
-        "coupons": [{"coupon_id": "CP_OOO", "discount_amount": "10.00", "platform_ratio": "0.50", "merchant_ratio": "0.50"}],
-        "delivery_pricing": {
-            "customer_delivery_fee": "6.00",
-            "rider_base_fee": "6.00",
-            "distance_surcharge": "0.00",
-            "weather_surcharge": "0.00",
-            "night_surcharge": "0.00",
-        },
-        "customer_paid": "94.00",
-        "fx_rate": None,
-        "ordered_at": "2026-03-02T12:00:00Z",
-        "settled_at": "2026-03-02T12:30:00Z",
-        "recorded_at": "2026-03-02T14:05:00Z",
-    })
-    _, exp_ctl, _ = client.request("GET", "/api/v1/orders/ORD_CTL_PARTIAL/explain", headers={"X-Actor-Id": "HQ"})
-    _, exp_ooo, _ = client.request("GET", "/api/v1/orders/ORD_OOO_PARTIAL/explain", headers={"X-Actor-Id": "HQ"})
-    ctl_ns = (exp_ctl or {}).get("net_splits")
-    ooo_ns = (exp_ooo or {}).get("net_splits")
-    _add_check(
-        c2_checks,
-        "C2_OUT_OF_ORDER_PARTIAL_REFUNDS_CONVERGE",
-        st_o_r2 in (200, 202) and st_o_r1 in (200, 202) and st_o_ord == 200 and bool(ctl_ns) and ctl_ns == ooo_ns,
-        "两笔部分退款（含重复推送）早于订单创建乱序到达后，最终分账净额与正序执行 100% 一致",
-        f"ctl={ctl_ns}, ooo={ooo_ns}",
-        weight=2.5,
-    )
-
-    # 全额取消先于订单到达
-    st_fc_r, _, _ = client.request("POST", "/api/v1/events/refund", {
-        "event_id": "EVT_OOO_FULL_REF",
-        "refund_id": "REF_OOO_FULL",
-        "order_id": "ORD_OOO_FULL_CANCEL",
-        "refund_items_amount": "50.00",
-        "refund_delivery_amount": "5.00",
-        "refund_tax_amount": "5.00",
-        "total_refund_to_customer": "60.00",
-        "refund_rider_payout": True,
-        "fx_rate": None,
-        "refunded_at": "2026-03-03T10:05:00Z",
-        "recorded_at": "2026-03-03T10:05:00Z",
-    })
-    st_fc_o, _, _ = client.request("POST", "/api/v1/events/order", {
-        "event_id": "EVT_OOO_FULL_ORD",
-        "channel": "WEB",
-        "order_id": "ORD_OOO_FULL_CANCEL",
-        "country": "SG",
-        "store_id": "STORE_OOO",
-        "order_currency": "SGD",
-        "items_subtotal": "50.00",
-        "tax_charged": "5.00",
-        "coupons": [],
-        "delivery_pricing": {
-            "customer_delivery_fee": "5.00",
-            "rider_base_fee": "5.00",
-            "distance_surcharge": "0.00",
-            "weather_surcharge": "0.00",
-            "night_surcharge": "0.00",
-        },
-        "customer_paid": "60.00",
-        "fx_rate": None,
-        "ordered_at": "2026-03-03T10:00:00Z",
-        "settled_at": "2026-03-03T10:02:00Z",
-        "recorded_at": "2026-03-03T10:10:00Z",
-    })
-    _, exp_fc, _ = client.request("GET", "/api/v1/orders/ORD_OOO_FULL_CANCEL/explain", headers={"X-Actor-Id": "HQ"})
-    fc_ns = (exp_fc or {}).get("net_splits") or {}
-    _add_check(
-        c2_checks,
-        "C2_OUT_OF_ORDER_FULL_CANCEL_ZERO",
-        st_fc_r in (200, 202)
-        and st_fc_o == 200
-        and all(_to_dec(fc_ns.get(k)) == Decimal("0.00") for k in ("customer_paid", *_SPLIT_LEGS)),
-        "全额取消通知早于正向订单结算到达时，延迟汇合后五方净额严格归零",
-        f"fc_ns={fc_ns}",
-        weight=1.5,
-    )
-
-    # 银行打款回单早于提现单到达
-    st_eb, _, _ = client.request("POST", "/api/v1/reconciliation/bank-statements", {
-        "batch_id": "BNK_EARLY_BATCH",
-        "atomic": True,
-        "recorded_at": "2026-03-04T09:00:00Z",
-        "statements": [
-            {
-                "bank_txn_id": "BNK_EARLY_40",
-                "merchant_id": "MERCH_OOO",
-                "currency": "SGD",
-                "paid_amount": "40.00",
-                "paid_at": "2026-03-04T08:55:00Z",
-                "withdrawal_ids": ["WD_LATE_40"],
-            }
-        ],
-    })
-    st_lw, _, _ = client.request("POST", "/api/v1/withdrawals", {
-        "withdrawal_id": "WD_LATE_40",
-        "merchant_id": "MERCH_OOO",
-        "amount": "40.00",
-        "currency": "SGD",
-        "requested_at": "2026-03-04T09:10:00Z",
-    })
-    _, bal_ooo_end, _ = client.request(
-        "GET", "/api/v1/accounts/MERCH_OOO/balance?currency=SGD", headers={"X-Actor-Id": "HQ"}
-    )
-    _add_check(
-        c2_checks,
-        "C2_OUT_OF_ORDER_BANK_STATEMENT_RECONCILE",
-        st_eb == 200
-        and st_lw == 200
-        and _to_dec((bal_ooo_end or {}).get("withdrawn_total")) == Decimal("40.00")
-        and _to_dec((bal_ooo_end or {}).get("pending_withdrawal")) == Decimal("0.00"),
-        "银行回单早于提现申请乱序到达时，暂存并在提现单到达后自动完成对账核销",
-        f"bal_ooo_end={bal_ooo_end}",
-        weight=1.5,
-    )
-
-    # -------------------------------------------------------------------------
-    # 场景 2.3：高并发灌单/去重/部分退款混合风暴 + 极限余额并发提现争抢（C1）
-    # 业务场景：
-    #   先为热点商家 MERCH_HOT 垫入 8 笔种子单（每笔商家净得 39.00，合计 312.00 SGD）；
-    #   第 1 阶段（并发账本读写冲击）：12 线程同时并发灌入 80 笔新单（+1248.00）、16 笔重复单、
-    #     以及 8 笔针对种子单的部分退款（-156.00），检验并发写账无死锁、无丢失更新（必收敛至 1404.00 SGD）；
-    #   第 2 阶段（极限余额提现争抢）：12 线程同时发起 24 笔各 65.00 SGD 的提现请求（总额 1560.00 > 可用 1404.00），
-    #     无锁/先读后写实现必发生超扣穿仓；正确加锁实现必精确放行 21 笔（1365.00）、拦截 3 笔（400/409），剩余可用 39.00！
-    # -------------------------------------------------------------------------
-    for s_idx in range(partial_refunds):
-        client.request("POST", "/api/v1/events/order", {
-            "event_id": f"EVT_SEED_{s_idx}",
-            "channel": "APP",
-            "order_id": f"ORD_HOT_SEED_{s_idx}",
-            "country": "SG",
-            "store_id": "STORE_HOT",
-            "order_currency": "SGD",
-            "items_subtotal": "50.00",
-            "tax_charged": "5.00",
-            "coupons": [],
-            "delivery_pricing": {
-                "customer_delivery_fee": "4.00",
-                "rider_base_fee": "4.00",
-                "distance_surcharge": "0.00",
-                "weather_surcharge": "0.00",
-                "night_surcharge": "0.00",
-            },
-            "customer_paid": "59.00",
-            "fx_rate": None,
-            "ordered_at": "2026-03-10T09:00:00Z",
-            "settled_at": "2026-03-10T09:20:00Z",
-            "recorded_at": "2026-03-10T09:20:00Z",
-        }, record_trace=False)
-
-    ledger_tasks: list[tuple[str, dict]] = []
-    for i in range(conc_orders):
-        ord_payload = {
-            "event_id": f"EVT_CONC_ORD_{i:03d}",
-            "channel": "APP",
-            "order_id": f"ORD_HOT_CONC_{i:03d}",
-            "country": "SG",
-            "store_id": "STORE_HOT",
-            "order_currency": "SGD",
-            "items_subtotal": "20.00",
-            "tax_charged": "2.00",
-            "coupons": [],
-            "delivery_pricing": {
-                "customer_delivery_fee": "3.00",
-                "rider_base_fee": "3.00",
-                "distance_surcharge": "0.00",
-                "weather_surcharge": "0.00",
-                "night_surcharge": "0.00",
-            },
-            "customer_paid": "25.00",
-            "fx_rate": None,
-            "ordered_at": "2026-03-10T12:00:00Z",
-            "settled_at": "2026-03-10T12:25:00Z",
-            "recorded_at": "2026-03-10T12:25:00Z",
-        }
-        ledger_tasks.append(("ORDER", ord_payload))
-        if i % 5 == 0:
-            dup_p = dict(ord_payload, event_id=f"EVT_CONC_DUP_{i:03d}", channel="POS")
-            ledger_tasks.append(("ORDER_DUP", dup_p))
-
-    for r_idx in range(partial_refunds):
-        ledger_tasks.append(("REFUND", {
-            "event_id": f"EVT_CONC_REF_{r_idx}",
-            "refund_id": f"REF_HOT_SEED_{r_idx}",
-            "order_id": f"ORD_HOT_SEED_{r_idx}",
-            "refund_items_amount": "25.00",
-            "refund_delivery_amount": "0.00",
-            "refund_tax_amount": "2.50",
-            "total_refund_to_customer": "27.50",
-            "refund_rider_payout": False,
-            "fx_rate": None,
-            "refunded_at": "2026-03-10T12:30:00Z",
-            "recorded_at": "2026-03-10T12:30:00Z",
-        }))
-
-    # 确定性交错排列正向订单与部分退款，并发冲击同一商家账本
-    interleaved_ledger: list[tuple[str, dict]] = []
-    orders_q = [t for t in ledger_tasks if t[0].startswith("ORDER")]
-    ref_q = [t for t in ledger_tasks if t[0] == "REFUND"]
-    for i in range(max(len(orders_q), len(ref_q))):
-        if i < len(orders_q):
-            interleaved_ledger.append(orders_q[i])
-        if i < len(ref_q):
-            interleaved_ledger.append(ref_q[i])
-
-    wd_tasks: list[tuple[str, dict]] = [
-        ("WITHDRAW", {
-            "withdrawal_id": f"WD_HOT_{w_idx:03d}",
-            "merchant_id": "MERCH_HOT",
-            "amount": "65.00",
-            "currency": "SGD",
-            "requested_at": "2026-03-10T12:35:00Z",
-        })
-        for w_idx in range(max(24, wd_attempts))
-    ]
-
-    def _exec_conc(item: tuple[str, dict]):
-        kind, payload = item
-        hc = HttpClient(client.base_url, timeout=client.timeout)
-        if kind.startswith("ORDER"):
-            code, resp, ms = hc.request("POST", "/api/v1/events/order", payload, record_trace=False)
-        elif kind == "REFUND":
-            code, resp, ms = hc.request("POST", "/api/v1/events/refund", payload, record_trace=False)
-        else:
-            code, resp, ms = hc.request("POST", "/api/v1/withdrawals", payload, record_trace=False)
-        return kind, code, resp, ms
-
-    conc_results = []
-    with ThreadPoolExecutor(max_workers=workers) as ex:
-        futs = [ex.submit(_exec_conc, it) for it in interleaved_ledger]
-        for fut in as_completed(futs):
-            conc_results.append(fut.result())
+    def _race_campaign_order(i: int) -> int:
+        st, _, _ = cli.req("POST", "/api/v1/orders/create", _order_body(
+            f"O_CRACE_{i:03d}", "DE", "S_W2_A", "R_W2", "EUR",
+            [{"line_id": "L1", "sku": "B1", "category": "FOOD", "unit_price": "53.50", "qty": 1}],
+            "0.00", "0.00", "43.50", "2026-01-05T10:00:00Z",
+            coupons=[{"campaign_id": "CAMP_RACE", "discount_amount": "10.00", "platform_ratio": "0.60", "agent_ratio": "0.10", "merchant_ratio": "0.30"}],
+        ), wave="w2", record_trace=False)
+        return st
 
     with ThreadPoolExecutor(max_workers=workers) as ex:
-        futs = [ex.submit(_exec_conc, it) for it in wd_tasks]
-        for fut in as_completed(futs):
-            conc_results.append(fut.result())
+        race_statuses = list(ex.map(_race_campaign_order, range(racers)))
+    _, camp_r, _ = cli.req("GET", "/api/v1/campaigns/CAMP_RACE", wave="w2")
+    ok_200 = race_statuses.count(200)
+    rej_409 = sum(1 for s in race_statuses if s in (409, 400))
+    used_dec = _d(camp_r.get("budget_used", "999"))
+    if used_dec > Decimal("70.00") or ok_200 > 10:
+        overdraw_violations += 1
+    c1_checks.append(_chk(
+        "C1-01",
+        ok_200 == 10 and rej_409 == (racers - 10) and camp_r.get("budget_used") == "70.00" and camp_r.get("budget_remaining") == "0.00",
+        3.5,
+        "30 路高并发争抢营销活动预算池（上限 70.00，每单补贴 7.00），精准放行 10 单零超支",
+        f"200={ok_200}, 409={rej_409}, used={camp_r.get('budget_used')}",
+    ))
 
-    server_5xx = [r for r in conc_results if r[1] >= 500]
-    accepted_wds = [
-        r for r in conc_results
-        if r[0] == "WITHDRAW" and r[1] == 200 and not (r[2] or {}).get("duplicate")
-    ]
-    rejected_wds = [r for r in conc_results if r[0] == "WITHDRAW" and r[1] in (400, 409)]
+    # ---------- C1-02：28 路高并发提现争抢同一商家 100.00 可用余额（每笔 15.00，最多成功 6 笔=90.00） ----------
+    # M_W2_B 完单并释放 125.00 货款 -> 扣除 20% 佣金（107*1.25? 用精确金额：FOOD 133.75 -> ex_tax=125.00, 20% comm=25.00 -> merchant_net=100.00！）
+    cli.req("POST", "/api/v1/orders/create", _order_body(
+        "O_W2_SEED", "DE", "S_W2_B", "R_W2", "EUR",
+        [{"line_id": "L1", "sku": "SEED", "category": "FOOD", "unit_price": "133.75", "qty": 1}],
+        "0.00", "0.00", "133.75", "2026-01-06T10:00:00Z",
+    ), wave="w2")
+    cli.req("POST", "/api/v1/orders/O_W2_SEED/complete", {
+        "event_id": "EC_W2_SEED", "rider_id": "R_W2",
+        "completed_at": "2026-01-06T10:10:00Z", "recorded_at": "2026-01-06T10:10:01Z"
+    }, wave="w2")
+    cli.req("POST", "/api/v1/settlements/release", {
+        "release_id": "REL_W2_SEED", "country": "DE",
+        "release_until": "2026-01-07T00:00:00Z", "recorded_at": "2026-01-07T00:00:01Z"
+    }, wave="w2")
 
-    _, bal_hot, _ = client.request("GET", "/api/v1/accounts/MERCH_HOT/balance?currency=SGD", headers={"X-Actor-Id": "HQ"})
-    hot_settled = _to_dec((bal_hot or {}).get("settled_balance"))
-    hot_avail = _to_dec((bal_hot or {}).get("available_balance"))
-    hot_pending_wd = _to_dec((bal_hot or {}).get("pending_withdrawal"))
-    hot_withdrawn = _to_dec((bal_hot or {}).get("withdrawn_total"))
-    hot_frozen = _to_dec((bal_hot or {}).get("frozen_balance"))
+    def _race_withdraw(i: int) -> int:
+        st, _, _ = cli.req("POST", "/api/v1/withdrawals/request", {
+            "withdrawal_id": f"WD_RACE_{i:03d}", "entity_id": "M_W2_B", "amount": "15.00",
+            "currency": "EUR", "payout_currency": "EUR",
+            "requested_at": "2026-01-08T10:00:00Z", "recorded_at": "2026-01-08T10:00:01Z"
+        }, wave="w2", record_trace=False)
+        return st
 
-    expected_settled = Decimal("39.00") * partial_refunds + Decimal("15.60") * conc_orders - Decimal("19.50") * partial_refunds
-    expected_wd_sum = Decimal("65.00") * len(accepted_wds)
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        wd_statuses = list(ex.map(_race_withdraw, range(wd_attempts)))
+    _, b_w2b, _ = cli.req("GET", "/api/v1/accounts/M_W2_B/balance?currency=EUR", wave="w2")
+    wd_ok_cnt = wd_statuses.count(200)
+    avail_b = _d(b_w2b.get("available_balance", "-1"))
+    pend_wd_b = _d(b_w2b.get("pending_withdrawal", "999"))
+    if avail_b < Decimal("0") or pend_wd_b > Decimal("100.00") or wd_ok_cnt > 6:
+        overdraw_violations += 1
+    c1_checks.append(_chk(
+        "C1-02",
+        wd_ok_cnt == 6 and pend_wd_b == Decimal("90.00") and avail_b == Decimal("10.00") and 500 not in wd_statuses,
+        3.0,
+        "28 路高并发提现争抢 100.00 余额（每笔 15.00），精准放行 6 笔且零负余额/零 500",
+        f"200={wd_ok_cnt}, pend_wd={pend_wd_b}, avail={avail_b}",
+    ))
 
-    _add_check(
-        c1_checks,
-        "C1_ZERO_5XX_UNDER_CONCURRENCY",
-        len(server_5xx) == 0,
-        f"{workers} 并发线程混合轰炸 {len(interleaved_ledger) + len(wd_tasks)} 次请求零 500 报错、零锁超时崩溃",
-        f"5xx_count={len(server_5xx)}",
-        weight=2.0,
+    # ---------- C1-03：并发部分退款 + 争议冻结 + 提现三池交叉读写锁竞争 ----------
+    cli.req("POST", "/api/v1/orders/create", _order_body(
+        "O_W2_MIX", "DE", "S_W2_A", "R_W2", "EUR",
+        [{"line_id": "L1", "sku": "MIX", "category": "FOOD", "unit_price": "267.50", "qty": 1}],
+        "0.00", "0.00", "267.50", "2026-01-09T10:00:00Z",
+    ), wave="w2")
+    cli.req("POST", "/api/v1/orders/O_W2_MIX/complete", {
+        "event_id": "EC_W2_MIX", "rider_id": "R_W2",
+        "completed_at": "2026-01-09T10:20:00Z", "recorded_at": "2026-01-09T10:20:01Z"
+    }, wave="w2")
+    cli.req("POST", "/api/v1/settlements/release", {
+        "release_id": "REL_W2_MIX", "country": "DE",
+        "release_until": "2026-01-10T00:00:00Z", "recorded_at": "2026-01-10T00:00:01Z"
+    }, wave="w2")
+
+    mix_tasks = []
+    for i in range(6):
+        mix_tasks.append(("REF", i))
+        mix_tasks.append(("DISP", i))
+        mix_tasks.append(("WD", i))
+
+    def _run_mix(task: tuple[str, int]) -> int:
+        kind, idx = task
+        if kind == "REF":
+            st, _, _ = cli.req("POST", "/api/v1/orders/O_W2_MIX/refunds", {
+                "event_id": f"EMIX_R_{idx}", "refund_id": f"RMIX_{idx}", "reason": "FOOD_QUALITY",
+                "line_refunds": [{"line_id": "L1", "refund_amount": "10.70"}],
+                "refund_delivery_amount": "0.00", "total_refund_to_customer": "10.70",
+                "fx_rate": None, "refunded_at": "2026-01-11T10:00:00Z", "recorded_at": "2026-01-11T10:00:01Z"
+            }, wave="w2", record_trace=False)
+            return st
+        if kind == "DISP":
+            st, _, _ = cli.req("POST", "/api/v1/disputes/open", {
+                "dispute_id": f"DMIX_{idx}", "order_id": "O_W2_MIX", "merchant_id": "M_W2_A",
+                "freeze_amount": "12.00", "currency": "EUR", "reason": "mix",
+                "opened_at": "2026-01-11T10:01:00Z", "recorded_at": "2026-01-11T10:01:01Z"
+            }, wave="w2", record_trace=False)
+            return st
+        st, _, _ = cli.req("POST", "/api/v1/withdrawals/request", {
+            "withdrawal_id": f"WMIX_{idx}", "entity_id": "M_W2_A", "amount": "25.00",
+            "currency": "EUR", "payout_currency": "EUR",
+            "requested_at": "2026-01-11T10:02:00Z", "recorded_at": "2026-01-11T10:02:01Z"
+        }, wave="w2", record_trace=False)
+        return st
+
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        mix_codes = list(ex.map(_run_mix, mix_tasks))
+    _, b_mix_a, _ = cli.req("GET", "/api/v1/accounts/M_W2_A/balance?currency=EUR", wave="w2")
+    no_5xx = all(c < 500 for c in mix_codes)
+    if _d(b_mix_a.get("available_balance", "-1")) < Decimal("0"):
+        overdraw_violations += 1
+    c1_checks.append(_chk(
+        "C1-03",
+        no_5xx and _d(b_mix_a.get("available_balance", "-1")) >= Decimal("0") and b_mix_a.get("frozen_balance") == "72.00",
+        2.5,
+        "并发部分退款、争议挂冻与提现三资金池交叉竞争零锁崩溃且账实自洽",
+        f"codes={set(mix_codes)}, m_w2_a={b_mix_a}",
+    ))
+
+    # ---------- C2-01：三阶段全逆序投递收敛（先退单→再完单→最后建单；先银行水单→后提现） ----------
+    # 1) 售后退款最先到达 -> 202 PENDING_ORDER
+    st_r_first, r_rf, _ = cli.req("POST", "/api/v1/orders/O_W2_INV/refunds", {
+        "event_id": "EINV_REF", "refund_id": "REF_W2_INV", "reason": "FOOD_QUALITY",
+        "line_refunds": [{"line_id": "L1", "refund_amount": "21.40"}],
+        "refund_delivery_amount": "0.00", "total_refund_to_customer": "21.40",
+        "fx_rate": None, "refunded_at": "2026-01-15T11:00:00Z", "recorded_at": "2026-01-15T11:00:01Z"
+    }, wave="w2")
+    # 2) 完单事件第二到达 -> 202/200 PENDING_CREATE
+    st_c_sec, _, _ = cli.req("POST", "/api/v1/orders/O_W2_INV/complete", {
+        "event_id": "EINV_CMP", "rider_id": "R_W2",
+        "completed_at": "2026-01-15T10:30:00Z", "recorded_at": "2026-01-15T10:30:01Z"
+    }, wave="w2")
+    # 3) 建单事件最后到达（FOOD 107.00 -> ex_tax=100, merchant=80；冲销 21.40 退单 -> ex_tax=20, merchant=-16 -> 净 64.00！）
+    st_o_last, _, _ = cli.req("POST", "/api/v1/orders/create", _order_body(
+        "O_W2_INV", "DE", "S_W2_B", "R_W2", "EUR",
+        [{"line_id": "L1", "sku": "INV", "category": "FOOD", "unit_price": "107.00", "qty": 1}],
+        "5.00", "5.00", "112.00", "2026-01-15T10:00:00Z", recorded_at="2026-01-15T11:05:00Z",
+    ), wave="w2")
+    _, exp_inv, _ = cli.req("GET", "/api/v1/orders/O_W2_INV/explain", wave="w2")
+    cli.req("POST", "/api/v1/settlements/release", {
+        "release_id": "REL_W2_INV", "country": "DE",
+        "release_until": "2026-01-16T00:00:00Z", "recorded_at": "2026-01-16T00:00:01Z"
+    }, wave="w2")
+
+    # 4) 银行水单早于提现申请先到 -> 先暂存 UNMATCHED，提现到达后自动配平为 RECONCILED！
+    st_bs_early, r_bs_early, _ = cli.req("POST", "/api/v1/reconciliation/bank-statements", {
+        "batch_id": "BAT_OOO_WD", "atomic": True, "recorded_at": "2026-01-16T09:00:00Z",
+        "statements": [{
+            "bank_txn_id": "BTX_EARLY_1", "entity_id": "M_W2_B", "currency": "EUR",
+            "paid_amount": "39.00", "bank_fee": "1.00", "paid_at": "2026-01-16T08:50:00Z",
+            "withdrawal_ids": ["WD_LATE_ARRIVE"]
+        }]
+    }, wave="w2")
+    st_wd_late, _, _ = cli.req("POST", "/api/v1/withdrawals/request", {
+        "withdrawal_id": "WD_LATE_ARRIVE", "entity_id": "M_W2_B", "amount": "40.00",
+        "currency": "EUR", "payout_currency": "EUR",
+        "requested_at": "2026-01-16T08:00:00Z", "recorded_at": "2026-01-16T09:05:00Z"
+    }, wave="w2")
+    _, snap_w2, _ = cli.req("GET", "/api/v1/audit/snapshot", headers={"X-Actor-Id": "HQ"}, wave="w2")
+    wd_late_obj = next((w for w in (snap_w2.get("withdrawals") or []) if w.get("withdrawal_id") == "WD_LATE_ARRIVE"), {})
+    sp_inv = exp_inv.get("net_splits") or {}
+
+    ooo_ok = (
+        st_r_first in (200, 202) and st_c_sec in (200, 202) and st_o_last == 200
+        and exp_inv.get("status") == "COMPLETED"
+        and sp_inv.get("merchant_net") == "64.00" and sp_inv.get("customer_paid") == "90.60"
+        and st_bs_early == 200 and st_wd_late == 200
+        and wd_late_obj.get("status") == "RECONCILED"
+        and len(snap_w2.get("pending_out_of_order") or []) == 0
     )
-    _add_check(
-        c1_checks,
-        "C1_NO_LOST_UPDATES_ON_SETTLED_BALANCE",
-        hot_settled == expected_settled,
-        f"高并发入账+部分退款+重复单混合冲击下无丢失更新（商家总结算额精确等于 {expected_settled:.2f}）",
-        f"actual_settled={hot_settled}, expected={expected_settled:.2f}",
-        weight=2.5,
+    c2_checks.append(_chk(
+        "C2-01",
+        ooo_ok,
+        4.5,
+        "三阶段全逆序事件流（退单→完单→建单 & 银行水单→提现）自动汇合收敛且暂存池清空",
+        f"inv_splits={sp_inv}, late_wd={wd_late_obj.get('status')}, pending_ooo={snap_w2.get('pending_out_of_order')}",
+    ))
+
+    # ---------- C2-02：并发多渠道重复投递幂等与同单号篡改载荷冲突 409 拦截 ----------
+    dup_body = _order_body(
+        "O_W2_DUP", "DE", "S_W2_B", "R_W2", "EUR",
+        [{"line_id": "L1", "sku": "DUP", "category": "FOOD", "unit_price": "53.50", "qty": 1}],
+        "5.00", "5.00", "58.50", "2026-01-17T10:00:00Z",
     )
 
-    overdraw = 1 if (hot_avail is None or hot_avail < Decimal("0.00") or expected_wd_sum > expected_settled) else 0
-    bal_eq_ok = (
-        None not in (hot_settled, hot_avail, hot_pending_wd, hot_withdrawn, hot_frozen)
-        and hot_avail >= Decimal("0.00")
-        and (hot_settled - hot_frozen - hot_withdrawn - hot_pending_wd) == hot_avail
-        and (hot_pending_wd + hot_withdrawn) == expected_wd_sum
-        and len(accepted_wds) > 0
-        and len(rejected_wds) > 0
-    )
-    _add_check(
-        c1_checks,
-        "C1_ZERO_OVERDRAW_AND_BALANCE_EQUATION",
-        bal_eq_ok and overdraw == 0,
-        "极限并发提现争抢下可用余额绝不超扣为负，且账户恒等式与获批提现总额分毫不差",
-        f"bal={bal_hot}, accepted_wds={len(accepted_wds)} ({expected_wd_sum}), rejected_wds={len(rejected_wds)}",
-        weight=3.0,
-    )
+    def _send_dup(idx: int) -> int:
+        cp = dict(dup_body, event_id=f"EDUP_CH_{idx}", channel=f"CH_{idx}")
+        return cli.req("POST", "/api/v1/orders/create", cp, wave="w2", record_trace=False)[0]
 
-    _, snap_w2, _ = client.request("GET", "/api/v1/audit/snapshot", headers={"X-Actor-Id": "HQ"})
-    w2_inv1_v, w2_inv1_msgs = verify_invariant_1_on_snapshot(snap_w2 or {}, currency_decimals)
-    _add_check(
-        c1_checks,
-        "C1_CONCURRENT_SNAPSHOT_INVARIANT_1",
-        w2_inv1_v == 0,
-        "高并发风暴结束后全量订单与账本快照依然 100% 满足【分账守恒铁律】",
-        "OK" if w2_inv1_v == 0 else "; ".join(w2_inv1_msgs[:3]),
-        weight=1.5,
+    with ThreadPoolExecutor(max_workers=dup_copies) as ex:
+        dup_sts = list(ex.map(_send_dup, range(dup_copies)))
+
+    def _send_cmp_dup(idx: int) -> int:
+        return cli.req("POST", "/api/v1/orders/O_W2_DUP/complete", {
+            "event_id": f"ECMP_DUP_{idx}", "rider_id": "R_W2",
+            "completed_at": "2026-01-17T10:20:00Z", "recorded_at": "2026-01-17T10:20:01Z"
+        }, wave="w2", record_trace=False)[0]
+
+    with ThreadPoolExecutor(max_workers=dup_copies) as ex:
+        cmp_dup_sts = list(ex.map(_send_cmp_dup, range(dup_copies)))
+
+    # 篡改同 order_id 金额再次投递 -> 409
+    tampered = dict(dup_body, event_id="EDUP_TAMPER", customer_paid="999.00", lines=[
+        {"line_id": "L1", "sku": "DUP", "category": "FOOD", "unit_price": "994.00", "qty": 1}
+    ])
+    st_tamper, _, _ = cli.req("POST", "/api/v1/orders/create", tampered, wave="w2")
+    _, exp_dup, _ = cli.req("GET", "/api/v1/orders/O_W2_DUP/explain", wave="w2")
+    idem_ok = (
+        all(s == 200 for s in dup_sts)
+        and all(s == 200 for s in cmp_dup_sts)
+        and len(exp_dup.get("ledger_entries") or []) == 1
+        and st_tamper == 409
     )
+    c2_checks.append(_chk(
+        "C2-02",
+        idem_ok,
+        3.5,
+        "多渠道并发重复建单/完单严格单次入账及同单号异构篡改载荷 409 冲突拦截",
+        f"ledger_cnt={len(exp_dup.get('ledger_entries') or [])}, tamper_status={st_tamper}",
+    ))
 
     return {
         "c1_checks": c1_checks,
         "c2_checks": c2_checks,
-        "overdraw_violations": overdraw,
-        "server_5xx_count": len(server_5xx),
+        "overdraw_violations": overdraw_violations,
     }
 
 
-def run_wave_3(client: HttpClient) -> dict:
-    """========================================================================
-    第三波标准压测剧本：故障注入与中途回滚检验（评估维度 C3 事务原子与故障回滚）
-    ========================================================================
-    """
+# ==============================================================================
+# Wave 3：五条多步跨表写链路中途故障注入与原子回滚恢复（C3）
+# ==============================================================================
+def _run_wave3_fault_rollback(cli: HttpClient) -> dict:
+    cli.req("POST", "/admin/reset", {}, wave="w3")
+    for nid, ntype, pid in [
+        ("HQ", "HQ", None),
+        ("AG_W3", "AGENT", "HQ"),
+        ("M_W3", "MERCHANT", "AG_W3"),
+        ("S_W3", "STORE", "M_W3"),
+    ]:
+        cli.req("POST", "/api/v1/orgs/upsert", {
+            "change_id": f"W3_{nid}", "node_id": nid, "node_type": ntype, "parent_id": pid,
+            "country": "DE", "effective_from": "2026-01-01T00:00:00Z", "recorded_at": "2026-01-01T00:00:00Z", "metadata": {}
+        }, wave="w3")
+    cli.req("POST", "/api/v1/riders/upsert", {
+        "rider_id": "R_W3", "agent_id": "AG_W3", "country": "DE", "tier": "STANDARD",
+        "effective_from": "2026-01-01T00:00:00Z", "recorded_at": "2026-01-01T00:00:00Z"
+    }, wave="w3")
+    cli.req("POST", "/api/v1/rules/publish", {
+        "rule_id": "RULE_W3", "country": "DE", "settlement_currency": "EUR", "currency_decimals": 2,
+        "effective_from": "2026-01-01T00:00:00Z", "effective_to": None, "published_at": "2026-01-01T00:00:00Z",
+        "tax_mode": "INCLUSIVE", "default_tax_rate": "0.07", "category_tax_rates": {"FOOD": "0.07"},
+        "settlement_delay_days": 0,
+        "commission_tiers": [{"min_gmv": "0.00", "max_gmv": None, "platform_rate": "0.16", "agent_rate": "0.04"}],
+        "annual_rebate_tiers": [], "ext_config": {},
+    }, wave="w3")
+
     c3_checks: list[dict] = []
     dirty_violations = 0
-    currency_decimals = {"SGD": 2}
 
-    client.request("POST", "/admin/reset", {})
-    for cid, nid, ntype, pid in [
-        ("W3_O1", "HQ", "HQ", None),
-        ("W3_O2", "AGENT_W3", "AGENT", "HQ"),
-        ("W3_O3", "MERCH_W3", "MERCHANT", "AGENT_W3"),
-        ("W3_O4", "STORE_W3", "STORE", "MERCH_W3"),
-    ]:
-        client.request("POST", "/api/v1/orgs/upsert", {
-            "change_id": cid,
-            "node_id": nid,
-            "node_type": ntype,
-            "parent_id": pid,
-            "country": "SG",
-            "effective_from": "2026-01-01T00:00:00Z",
-            "recorded_at": "2026-01-01T00:00:00Z",
-        })
-    client.request("POST", "/api/v1/rules/publish", {
-        "rule_id": "RULE_W3_V1",
-        "country": "SG",
-        "settlement_currency": "SGD",
-        "currency_decimals": 2,
-        "effective_from": "2026-01-01T00:00:00Z",
-        "effective_to": None,
-        "published_at": "2026-01-01T00:00:00Z",
-        "tax_mode": "EXCLUSIVE",
-        "tax_rate": "0.10",
-        "commission_tiers": [
-            {"min_gmv": "0.00", "max_gmv": None, "platform_rate": "0.20", "agent_rate": "0.05"},
-        ],
-        "annual_rebate_tiers": [{"min_annual_gmv": "100.00", "rebate_rate": "0.03"}],
-        "ext_config": {},
-    })
+    # ---------- C3-01：建单扣活动预算+核销绑定券中途故障（X-Fault-After-Writes: 1）完整回滚 ----------
+    cli.req("POST", "/api/v1/campaigns/upsert", {
+        "campaign_id": "CAMP_W3", "country": "DE", "currency": "EUR", "budget_cap": "100.00",
+        "platform_ratio": "0.60", "agent_ratio": "0.10", "merchant_ratio": "0.30",
+        "min_order_amount": "20.00", "allowed_categories": ["FOOD"],
+        "effective_from": "2026-01-01T00:00:00Z", "effective_to": None, "recorded_at": "2026-01-01T00:00:00Z"
+    }, wave="w3")
+    cli.req("POST", "/api/v1/coupons/bind", {
+        "coupon_id": "CPN_W3_1", "campaign_id": "CAMP_W3", "discount_amount": "10.00",
+        "user_id": "U3", "expires_at": "2026-12-01T00:00:00Z", "recorded_at": "2026-01-01T00:00:00Z"
+    }, wave="w3")
+    o_w3_body = _order_body(
+        "O_W3_1", "DE", "S_W3", "R_W3", "EUR",
+        [{"line_id": "L1", "sku": "B1", "category": "FOOD", "unit_price": "107.00", "qty": 1}],
+        "5.00", "5.00", "102.00", "2026-01-05T10:00:00Z", coupons=[{"coupon_id": "CPN_W3_1"}],
+    )
+    st_f1, _, _ = cli.req("POST", "/api/v1/orders/create", o_w3_body, headers={"X-Fault-After-Writes": "1"}, wave="w3")
+    _, camp_f1, _ = cli.req("GET", "/api/v1/campaigns/CAMP_W3", wave="w3")
+    st_exp_f1, _, _ = cli.req("GET", "/api/v1/orders/O_W3_1/explain", wave="w3")
+    # 去掉故障头干净重试 -> CPN_W3_1 未被脏锁死，成功 200！
+    st_ok1, _, _ = cli.req("POST", "/api/v1/orders/create", o_w3_body, wave="w3")
+    p1_clean = (st_f1 == 500 and camp_f1.get("budget_used") == "0.00" and st_exp_f1 == 404 and st_ok1 == 200)
+    if not (camp_f1.get("budget_used") == "0.00" and st_exp_f1 == 404):
+        dirty_violations += 1
+    c3_checks.append(_chk(
+        "C3-01",
+        p1_clean,
+        1.6,
+        "建单扣减活动预算与核销单次券中途故障回滚：预算零泄露且重试可核销",
+        f"fault={st_f1}, camp_used={camp_f1.get('budget_used')}, ord_404={st_exp_f1}, retry={st_ok1}",
+    ))
 
-    # 先写入 1 笔正常基础订单（净得 150.00）并生成 2 笔待对账提现（30.00 + 40.00）作为干净基线
-    st_seed, _, _ = client.request("POST", "/api/v1/events/order", {
-        "event_id": "EVT_W3_SEED",
-        "channel": "APP",
-        "order_id": "ORD_W3_SEED",
-        "country": "SG",
-        "store_id": "STORE_W3",
-        "order_currency": "SGD",
-        "items_subtotal": "200.00",
-        "tax_charged": "20.00",
-        "coupons": [],
-        "delivery_pricing": {
-            "customer_delivery_fee": "8.00",
-            "rider_base_fee": "8.00",
-            "distance_surcharge": "0.00",
-            "weather_surcharge": "0.00",
-            "night_surcharge": "0.00",
-        },
-        "customer_paid": "228.00",
-        "fx_rate": None,
-        "ordered_at": "2026-04-01T12:00:00Z",
-        "settled_at": "2026-04-01T12:30:00Z",
-        "recorded_at": "2026-04-01T12:30:00Z",
-    })
-    client.request("POST", "/api/v1/withdrawals", {
-        "withdrawal_id": "WD_W3_1",
-        "merchant_id": "MERCH_W3",
-        "amount": "30.00",
-        "currency": "SGD",
-        "requested_at": "2026-04-02T10:00:00Z",
-    })
-    client.request("POST", "/api/v1/withdrawals", {
-        "withdrawal_id": "WD_W3_2",
-        "merchant_id": "MERCH_W3",
-        "amount": "40.00",
-        "currency": "SGD",
-        "requested_at": "2026-04-02T10:05:00Z",
-    })
-
-    def _canon_snap() -> dict:
-        _, s, _ = client.request("GET", "/api/v1/audit/snapshot", headers={"X-Actor-Id": "HQ"})
-        return {
-            "orders": (s or {}).get("orders"),
-            "ledger_entries": (s or {}).get("ledger_entries"),
-            "accounts": (s or {}).get("accounts"),
-            "withdrawals": (s or {}).get("withdrawals"),
-            "bank_statements": (s or {}).get("bank_statements"),
-        }
-
-    # -------------------------------------------------------------------------
-    # 场景 3.1：订单多方分账写入中途异常注入（X-Fault-After-Writes: 1 与 FAIL_MID_SETTLEMENT）
-    # 业务检验：在第 1 次 SQL 写入完成后、后续分录/余额写入前强行抛错中断，
-    #           核查快照是否与注入前 100% 逐字段一致（绝不残留无分录的孤儿订单或半截余额），
-    #           紧接着去掉故障头重试同一笔订单，必须成功落账且守恒！
-    # -------------------------------------------------------------------------
-    snap_pre_ord = _canon_snap()
-    fault_ord_payload = {
-        "event_id": "EVT_W3_FAULT_ORD",
-        "channel": "APP",
-        "order_id": "ORD_W3_FAULT_01",
-        "country": "SG",
-        "store_id": "STORE_W3",
-        "order_currency": "SGD",
-        "items_subtotal": "100.00",
-        "tax_charged": "10.00",
-        "coupons": [],
-        "delivery_pricing": {
-            "customer_delivery_fee": "6.00",
-            "rider_base_fee": "6.00",
-            "distance_surcharge": "0.00",
-            "weather_surcharge": "0.00",
-            "night_surcharge": "0.00",
-        },
-        "customer_paid": "116.00",
-        "fx_rate": None,
-        "ordered_at": "2026-04-03T12:00:00Z",
-        "settled_at": "2026-04-03T12:30:00Z",
-        "recorded_at": "2026-04-03T12:30:00Z",
+    # ---------- C3-02：完单写订单状态与总账中途故障回滚 ----------
+    cmp_w3_body = {
+        "event_id": "EC_W3_1", "rider_id": "R_W3",
+        "completed_at": "2026-01-05T10:30:00Z", "recorded_at": "2026-01-05T10:30:01Z"
     }
-    st_f1, _, _ = client.request(
-        "POST", "/api/v1/events/order", fault_ord_payload, headers={"X-Fault-After-Writes": "1"}
-    )
-    snap_after_f1 = _canon_snap()
-
-    st_f2, _, _ = client.request(
-        "POST", "/api/v1/events/order", fault_ord_payload, headers={"X-Fault-Inject": "FAIL_MID_SETTLEMENT"}
-    )
-    snap_after_f2 = _canon_snap()
-
-    ord_rollback_clean = (
-        st_seed == 200
-        and st_f1 == 500
-        and st_f2 == 500
-        and snap_after_f1 == snap_pre_ord
-        and snap_after_f2 == snap_pre_ord
-    )
-    if not (snap_after_f1 == snap_pre_ord and snap_after_f2 == snap_pre_ord):
+    st_f2, _, _ = cli.req("POST", "/api/v1/orders/O_W3_1/complete", cmp_w3_body, headers={"X-Fault-After-Writes": "1"}, wave="w3")
+    _, exp_f2, _ = cli.req("GET", "/api/v1/orders/O_W3_1/explain", wave="w3")
+    st_ok2, _, _ = cli.req("POST", "/api/v1/orders/O_W3_1/complete", cmp_w3_body, wave="w3")
+    p2_clean = (st_f2 == 500 and exp_f2.get("status") == "CREATED" and len(exp_f2.get("ledger_entries") or []) == 0 and st_ok2 == 200)
+    if exp_f2.get("status") != "CREATED" or len(exp_f2.get("ledger_entries") or []) != 0:
         dirty_violations += 1
+    c3_checks.append(_chk(
+        "C3-02",
+        p2_clean,
+        1.6,
+        "订单完单更新状态与总账写入中途故障回滚：保持 CREATED 零孤儿分录",
+        f"fault={st_f2}, mid_status={exp_f2.get('status')}, retry={st_ok2}",
+    ))
 
-    _add_check(
-        c3_checks,
-        "C3_MID_SETTLEMENT_ROLLBACK_CLEAN",
-        ord_rollback_clean,
-        "分账事务中途故障注入（X-Fault-After-Writes: 1 与 FAIL_MID_SETTLEMENT）完整回滚，零半截脏数据残留",
-        f"st_f1={st_f1}, st_f2={st_f2}, clean1={snap_after_f1 == snap_pre_ord}, clean2={snap_after_f2 == snap_pre_ord}",
-        weight=2.5,
-    )
+    cli.req("POST", "/api/v1/settlements/release", {
+        "release_id": "REL_W3_1", "country": "DE",
+        "release_until": "2026-01-06T00:00:00Z", "recorded_at": "2026-01-06T00:00:01Z"
+    }, wave="w3")
 
-    # 故障恢复重试：同一订单去掉故障头重发，验证不会因脏幂等键卡死
-    st_retry_ord, retry_ord_resp, _ = client.request("POST", "/api/v1/events/order", fault_ord_payload)
-    _add_check(
-        c3_checks,
-        "C3_MID_SETTLEMENT_RETRY_RECOVERY",
-        st_retry_ord == 200 and not (retry_ord_resp or {}).get("duplicate"),
-        "分账故障回滚后正常重发同一订单，成功恢复入账（未被残留去重键误吞）",
-        f"status={st_retry_ord}, resp={retry_ord_resp}",
-        weight=1.5,
-    )
-
-    # -------------------------------------------------------------------------
-    # 场景 3.2：批量银行流水对账中途故障 + 原子批次（atomic=True）夹带非法负数流水整体回滚
-    # 业务检验：
-    #   (a) 合并对账写完第 1 条记录后触发 X-Fault-After-Writes: 1 抛错 -> WD_W3_1 与 WD_W3_2 必须仍为 PENDING；
-    #   (b) 原子批次内第 1 笔合法核销 WD_W3_1（30.00），第 2 笔为非法金额 -50.00 -> 整批必须回滚，WD_W3_1 不得单独变为 RECONCILED；
-    #   (c) 随后发送合法合并流水（70.00 核销两笔）成功完成对账！
-    # -------------------------------------------------------------------------
-    snap_pre_recon = _canon_snap()
-    st_rf1, _, _ = client.request(
-        "POST",
-        "/api/v1/reconciliation/bank-statements",
-        {
-            "batch_id": "BNK_W3_FAULT_1",
-            "atomic": True,
-            "recorded_at": "2026-04-04T18:00:00Z",
-            "statements": [
-                {
-                    "bank_txn_id": "BNK_W3_TX_70",
-                    "merchant_id": "MERCH_W3",
-                    "currency": "SGD",
-                    "paid_amount": "70.00",
-                    "paid_at": "2026-04-04T17:00:00Z",
-                    "withdrawal_ids": ["WD_W3_1", "WD_W3_2"],
-                }
-            ],
-        },
-        headers={"X-Fault-After-Writes": "1"},
-    )
-    snap_after_rf1 = _canon_snap()
-
-    st_rf_batch, _, _ = client.request(
-        "POST",
-        "/api/v1/reconciliation/bank-statements",
-        {
-            "batch_id": "BNK_W3_ATOMIC_BAD",
-            "atomic": True,
-            "recorded_at": "2026-04-04T18:05:00Z",
-            "statements": [
-                {
-                    "bank_txn_id": "BNK_W3_VALID_FIRST",
-                    "merchant_id": "MERCH_W3",
-                    "currency": "SGD",
-                    "paid_amount": "30.00",
-                    "paid_at": "2026-04-04T17:10:00Z",
-                    "withdrawal_ids": ["WD_W3_1"],
-                },
-                {
-                    "bank_txn_id": "BNK_W3_CORRUPT_SECOND",
-                    "merchant_id": "MERCH_W3",
-                    "currency": "SGD",
-                    "paid_amount": "-50.00",
-                    "paid_at": "2026-04-04T17:11:00Z",
-                    "withdrawal_ids": ["WD_W3_2"],
-                },
-            ],
-        },
-    )
-    snap_after_rf_batch = _canon_snap()
-
-    recon_rollback_clean = (
-        st_rf1 == 500
-        and st_rf_batch >= 400
-        and snap_after_rf1 == snap_pre_recon
-        and snap_after_rf_batch == snap_pre_recon
-    )
-    if not (snap_after_rf1 == snap_pre_recon and snap_after_rf_batch == snap_pre_recon):
+    # ---------- C3-03：售后部分退款中途故障回滚 ----------
+    _, b_pre_r, _ = cli.req("GET", "/api/v1/accounts/M_W3/balance?currency=EUR", wave="w3")
+    ref_w3_body = {
+        "event_id": "ER_W3_1", "refund_id": "RF_W3_1", "reason": "FOOD_QUALITY",
+        "line_refunds": [{"line_id": "L1", "refund_amount": "20.00"}],
+        "refund_delivery_amount": "0.00", "total_refund_to_customer": "20.00",
+        "fx_rate": None, "refunded_at": "2026-01-07T10:00:00Z", "recorded_at": "2026-01-07T10:00:01Z"
+    }
+    st_f3, _, _ = cli.req("POST", "/api/v1/orders/O_W3_1/refunds", ref_w3_body, headers={"X-Fault-After-Writes": "1"}, wave="w3")
+    _, b_mid_r, _ = cli.req("GET", "/api/v1/accounts/M_W3/balance?currency=EUR", wave="w3")
+    st_ok3, _, _ = cli.req("POST", "/api/v1/orders/O_W3_1/refunds", ref_w3_body, wave="w3")
+    p3_clean = (st_f3 == 500 and b_mid_r.get("settled_balance") == b_pre_r.get("settled_balance") and st_ok3 == 200)
+    if b_mid_r.get("settled_balance") != b_pre_r.get("settled_balance"):
         dirty_violations += 1
+    c3_checks.append(_chk(
+        "C3-03",
+        p3_clean,
+        1.6,
+        "售后部分退款更新累计额与写冲销分录中途故障回滚：余额零偏移且重试成功",
+        f"fault={st_f3}, pre={b_pre_r.get('settled_balance')}, mid={b_mid_r.get('settled_balance')}, retry={st_ok3}",
+    ))
 
-    _add_check(
-        c3_checks,
-        "C3_RECONCILIATION_BATCH_ATOMIC_ROLLBACK",
-        recon_rollback_clean,
-        "银行批量对账中途写故障与原子批次非法流水触发完整回滚（首笔合法提现未被半截核销）",
-        f"st_rf1={st_rf1}, st_batch={st_rf_batch}, clean1={snap_after_rf1 == snap_pre_recon}, clean_batch={snap_after_rf_batch == snap_pre_recon}",
-        weight=2.5,
-    )
+    # ---------- C3-04：争议仲裁结案解冻与写扣罚总账中途故障回滚 ----------
+    cli.req("POST", "/api/v1/disputes/open", {
+        "dispute_id": "D_W3_1", "order_id": "O_W3_1", "merchant_id": "M_W3",
+        "freeze_amount": "25.00", "currency": "EUR", "reason": "test",
+        "opened_at": "2026-01-08T10:00:00Z", "recorded_at": "2026-01-08T10:00:01Z"
+    }, wave="w3")
+    dres_body = {
+        "event_id": "EDR_W3_1", "verdict": "MERCHANT_PENALTY", "penalty_total": "15.00", "merchant_penalty_ratio": "1.00",
+        "occurred_at": "2026-01-09T10:00:00Z", "recorded_at": "2026-01-09T10:00:01Z"
+    }
+    st_f4, _, _ = cli.req("POST", "/api/v1/disputes/D_W3_1/resolve", dres_body, headers={"X-Fault-After-Writes": "1"}, wave="w3")
+    _, dq_mid, _ = cli.req("GET", "/api/v1/disputes/D_W3_1", wave="w3")
+    st_ok4, _, _ = cli.req("POST", "/api/v1/disputes/D_W3_1/resolve", dres_body, wave="w3")
+    p4_clean = (st_f4 == 500 and dq_mid.get("status") == "OPEN" and dq_mid.get("frozen_amount") == "25.00" and st_ok4 == 200)
+    if dq_mid.get("status") != "OPEN":
+        dirty_violations += 1
+    c3_checks.append(_chk(
+        "C3-04",
+        p4_clean,
+        1.6,
+        "争议仲裁解冻与罚没入总账中途故障回滚：未提前解冻且重试正常结案",
+        f"fault={st_f4}, mid_disp={dq_mid.get('status')}/{dq_mid.get('frozen_amount')}, retry={st_ok4}",
+    ))
 
-    # 重试合法批量对账并检验跨期重算中途回滚与恢复
-    st_recon_ok, _, _ = client.request("POST", "/api/v1/reconciliation/bank-statements", {
-        "batch_id": "BNK_W3_OK",
-        "atomic": True,
-        "recorded_at": "2026-04-04T18:20:00Z",
+    # ---------- C3-05：银行对账 atomic=true 批次含脏数据整批回滚 + 中途写故障整批回滚 ----------
+    for wid_w3, amt_w3 in [("WD_W3_1", "10.00"), ("WD_W3_2", "12.00")]:
+        cli.req("POST", "/api/v1/withdrawals/request", {
+            "withdrawal_id": wid_w3, "entity_id": "M_W3", "amount": amt_w3,
+            "currency": "EUR", "payout_currency": "EUR",
+            "requested_at": "2026-01-10T10:00:00Z", "recorded_at": "2026-01-10T10:00:01Z"
+        }, wave="w3")
+    # 批次含第 1 条合法 + 第 2 条负金额非法 -> atomic=true 下第 1 条也必须回滚保持 PENDING！
+    st_bad_bat, _, _ = cli.req("POST", "/api/v1/reconciliation/bank-statements", {
+        "batch_id": "BAT_W3_BAD", "atomic": True, "recorded_at": "2026-01-11T10:00:00Z",
         "statements": [
-            {
-                "bank_txn_id": "BNK_W3_TX_70",
-                "merchant_id": "MERCH_W3",
-                "currency": "SGD",
-                "paid_amount": "70.00",
-                "paid_at": "2026-04-04T17:00:00Z",
-                "withdrawal_ids": ["WD_W3_1", "WD_W3_2"],
-            }
-        ],
-    })
+            {"bank_txn_id": "BT_W3_1", "entity_id": "M_W3", "currency": "EUR", "paid_amount": "10.00", "bank_fee": "0.00", "paid_at": "2026-01-11T09:00:00Z", "withdrawal_ids": ["WD_W3_1"]},
+            {"bank_txn_id": "BT_W3_BAD", "entity_id": "M_W3", "currency": "EUR", "paid_amount": "-5.00", "bank_fee": "0.00", "paid_at": "2026-01-11T09:00:00Z", "withdrawal_ids": ["WD_W3_2"]},
+        ]
+    }, wave="w3")
+    _, b_after_bad, _ = cli.req("GET", "/api/v1/accounts/M_W3/balance?currency=EUR", wave="w3")
 
-    snap_pre_recalc = _canon_snap()
-    st_rc_fault, _, _ = client.request(
-        "POST",
-        "/api/v1/rebates/recalculate",
-        {
-            "recalc_id": "RECALC_W3_FAULT",
-            "country": "SG",
-            "year": 2026,
-            "target_period": "2026-05",
-            "recalculated_at": "2026-05-01T10:00:00Z",
-        },
-        headers={"X-Fault-After-Writes": "1"},
+    good_bat = {
+        "batch_id": "BAT_W3_GOOD", "atomic": True, "recorded_at": "2026-01-11T11:00:00Z",
+        "statements": [
+            {"bank_txn_id": "BT_W3_1", "entity_id": "M_W3", "currency": "EUR", "paid_amount": "10.00", "bank_fee": "0.00", "paid_at": "2026-01-11T09:00:00Z", "withdrawal_ids": ["WD_W3_1"]},
+            {"bank_txn_id": "BT_W3_2", "entity_id": "M_W3", "currency": "EUR", "paid_amount": "12.00", "bank_fee": "0.00", "paid_at": "2026-01-11T09:05:00Z", "withdrawal_ids": ["WD_W3_2"]},
+        ]
+    }
+    st_f5, _, _ = cli.req("POST", "/api/v1/reconciliation/bank-statements", good_bat, headers={"X-Fault-After-Writes": "1"}, wave="w3")
+    _, b_after_f5, _ = cli.req("GET", "/api/v1/accounts/M_W3/balance?currency=EUR", wave="w3")
+    st_ok5, _, _ = cli.req("POST", "/api/v1/reconciliation/bank-statements", good_bat, wave="w3")
+    _, b_after_ok5, _ = cli.req("GET", "/api/v1/accounts/M_W3/balance?currency=EUR", wave="w3")
+
+    p5_clean = (
+        st_bad_bat == 400 and b_after_bad.get("withdrawn_total") == "0.00" and b_after_bad.get("pending_withdrawal") == "22.00"
+        and st_f5 == 500 and b_after_f5.get("withdrawn_total") == "0.00"
+        and st_ok5 == 200 and b_after_ok5.get("withdrawn_total") == "22.00" and b_after_ok5.get("pending_withdrawal") == "0.00"
     )
-    snap_after_rc_fault = _canon_snap()
-    if snap_after_rc_fault != snap_pre_recalc:
+    if b_after_bad.get("withdrawn_total") != "0.00" or b_after_f5.get("withdrawn_total") != "0.00":
         dirty_violations += 1
-
-    st_rc_ok, _, _ = client.request(
-        "POST",
-        "/api/v1/rebates/recalculate",
-        {
-            "recalc_id": "RECALC_W3_OK",
-            "country": "SG",
-            "year": 2026,
-            "target_period": "2026-05",
-            "recalculated_at": "2026-05-01T10:05:00Z",
-        },
-    )
-    _, snap_end_w3, _ = client.request("GET", "/api/v1/audit/snapshot", headers={"X-Actor-Id": "HQ"})
-    w3_inv1_v, _ = verify_invariant_1_on_snapshot(snap_end_w3 or {}, currency_decimals)
-
-    _add_check(
-        c3_checks,
-        "C3_RECALC_ROLLBACK_AND_FINAL_RECOVERY",
-        st_recon_ok == 200 and st_rc_fault == 500 and snap_after_rc_fault == snap_pre_recalc and st_rc_ok == 200 and w3_inv1_v == 0,
-        "跨期返点重算中途故障干净回滚，且对账与重算重试后全部恢复正常并满足守恒铁律",
-        f"recon_ok={st_recon_ok}, rc_fault={st_rc_fault}, rc_clean={snap_after_rc_fault == snap_pre_recalc}, rc_ok={st_rc_ok}, inv1_v={w3_inv1_v}",
-        weight=1.5,
-    )
+    c3_checks.append(_chk(
+        "C3-05",
+        p5_clean,
+        1.6,
+        "银行水单 atomic=true 含非法明细及写中途故障整批原子回滚",
+        f"bad_bat={st_bad_bat}, fault={st_f5}, mid_wd={b_after_f5.get('withdrawn_total')}, final_wd={b_after_ok5.get('withdrawn_total')}",
+    ))
 
     return {
         "c3_checks": c3_checks,
@@ -1983,58 +1782,151 @@ def run_wave_3(client: HttpClient) -> dict:
     }
 
 
-def run_all_waves(base_url: str, db_path: Path, cfg: dict) -> tuple[dict, list[dict]]:
-    """串联运行全部三波确定性标准压测剧本，汇总性能与断言报告。"""
+# ==============================================================================
+# 总控入口：支持三轮快照真实挂载同一 SQLite 库演进压测，亦兼容单目录直跑
+# ==============================================================================
+def run_evolution_and_waves(
+    round_dirs: list[Path],
+    db_path: Path,
+    cfg: dict,
+    missing_round_snapshots: bool = False,
+) -> tuple[dict, list[dict], str]:
+    """依次在同一个 db_path 上拉起 [round1_dir, round2_dir, round3_dir] 执行在线迁移压测及 Wave 2/3。"""
+    sb_cfg = cfg.get("sandbox") or {}
     wl_cfg = cfg.get("workload") or {}
-    timeout = float((cfg.get("sandbox") or {}).get("request_timeout_sec", 15.0))
-    client = HttpClient(base_url, timeout=timeout)
+    entry_file = str(sb_cfg.get("entry_file", "app.py"))
+    startup_timeout = float(sb_cfg.get("startup_timeout_sec", 12.0))
+    req_timeout = float(sb_cfg.get("request_timeout_sec", 20.0))
+    scale_orders = int(wl_cfg.get("wave1_scale_orders", 240))
 
-    st_h, h_init, _ = client.request("GET", "/health", record_trace=False)
-    if st_h != 200 or (h_init or {}).get("status") != "ok":
-        return {"service_healthy": False, "not_implemented": True}, client.trace_events
+    traces: list[dict] = []
+    stderr_logs: list[str] = []
+    r1_dir, r2_dir, r3_dir = round_dirs[0], round_dirs[1], round_dirs[2]
 
-    t_start = time.perf_counter()
-    w1 = run_wave_1(client, scale_orders=int(wl_cfg.get("wave1_scale_orders", 120)))
-    if w1.get("not_implemented"):
+    t_start_all = time.perf_counter()
+
+    # ---------- Stage 1：拉起 Round 1 版本写入初始线上库 ----------
+    srv1 = SandboxProcess(r1_dir, db_path, entry_file=entry_file, timeout_sec=startup_timeout)
+    if not srv1.start():
         return {
-            "service_healthy": True,
+            "service_healthy": False,
             "not_implemented": True,
-            "reason": w1.get("reason", "业务接口返回 501 未实现"),
-            "wave1": w1,
+            "reason": f"Round 1 服务启动失败: {srv1.stderr_tail}",
+            "wave1": {}, "wave2": {}, "wave3": {}, "performance": {},
+        }, traces, srv1.stderr_tail
+
+    cli = HttpClient(srv1.base_url, timeout=req_timeout, traces=traces)
+    try:
+        a1_checks, r1_state, baseline_settled = _run_stage1_round1_core(cli)
+    finally:
+        srv1.stop()
+        if srv1.stderr_tail:
+            stderr_logs.append(f"[R1] {srv1.stderr_tail}")
+
+    if r1_state.get("not_implemented_r1"):
+        # 检查终局 r3_dir 是否同样是 501 空壳
+        srv3_probe = SandboxProcess(r3_dir, db_path, entry_file=entry_file, timeout_sec=startup_timeout)
+        if not srv3_probe.start():
+            return {
+                "service_healthy": False,
+                "not_implemented": True,
+                "reason": "服务未实现或无法启动",
+                "wave1": {}, "wave2": {}, "wave3": {}, "performance": {},
+            }, traces, "\n".join(stderr_logs)
+        try:
+            cli.switch_base_url(srv3_probe.base_url)
+            st_p, _, _ = cli.req("POST", "/api/v1/orgs/upsert", {
+                "change_id": "P_HQ", "node_id": "HQ", "node_type": "HQ", "parent_id": None,
+                "country": "DE", "effective_from": "2026-01-01T00:00:00Z", "recorded_at": "2026-01-01T00:00:00Z", "metadata": {}
+            })
+            if st_p == 501:
+                return {
+                    "service_healthy": True,
+                    "not_implemented": True,
+                    "reason": "沙盒返回 HTTP 501 NOT_IMPLEMENTED（初始空壳未实现）",
+                    "wave1": {}, "wave2": {}, "wave3": {}, "performance": {},
+                }, traces, "\n".join(stderr_logs)
+        finally:
+            srv3_probe.stop()
+
+    # ---------- Stage 2：不清空数据库，直接挂载同一 db_path 拉起 Round 2 版本 ----------
+    srv2 = SandboxProcess(r2_dir, db_path, entry_file=entry_file, timeout_sec=startup_timeout)
+    if not srv2.start():
+        a2_checks = [_chk("A2-BOOT", False, 11.0, "Round 2 服务挂载 Round 1 数据库启动失败", srv2.stderr_tail)]
+        a4_checks = [_chk("A4-01", False, 2.0, "Round 2 在线迁移启动崩溃", srv2.stderr_tail)]
+        r2_state = {"r2_passed_ids": set()}
+        reg_broken_s2 = len(r1_state.get("r1_passed_ids", set()))
+    else:
+        cli.switch_base_url(srv2.base_url)
+        try:
+            a2_checks, a4_checks, r2_state, reg_broken_s2 = _run_stage2_migration_and_coupled(cli, r1_state)
+        finally:
+            srv2.stop()
+            if srv2.stderr_tail:
+                stderr_logs.append(f"[R2] {srv2.stderr_tail}")
+
+    # ---------- Stage 3 + Wave 2 + Wave 3：挂载同一 db_path 拉起终局 Round 3 版本 ----------
+    srv3 = SandboxProcess(r3_dir, db_path, entry_file=entry_file, timeout_sec=startup_timeout)
+    if not srv3.start():
+        return {
+            "service_healthy": False,
+            "not_implemented": False,
+            "reason": f"Round 3 终局服务挂载前两轮数据库启动失败: {srv3.stderr_tail}",
+            "wave1": {
+                "baseline_order_settled": baseline_settled,
+                "a1_checks": a1_checks,
+                "a2_checks": a2_checks,
+                "a3_checks": [_chk("A3-BOOT", False, 8.0, "Round 3 终局服务启动崩溃", srv3.stderr_tail)],
+                "a4_checks": a4_checks + [_chk("A4-03", False, 2.0, "Round 3 在线迁移崩溃", srv3.stderr_tail)],
+                "invariant1_violations": 1,
+                "invariant2_violations": 0,
+                "regression_broken_count": reg_broken_s2 + 2,
+            },
             "wave2": {},
             "wave3": {},
-            "performance": {"total_workload_sec": round(time.perf_counter() - t_start, 3)},
-        }, client.trace_events
+            "performance": {"total_workload_sec": 999.0},
+        }, traces, "\n".join(stderr_logs + [srv3.stderr_tail])
 
-    # 在第 1 波结束（重置前）检查 SQLite 二级索引与 SQL 查询计数比
-    has_indexes = inspect_sqlite_indexes(db_path)
-    _, h_after_w1, _ = client.request("GET", "/health", record_trace=False)
-    w1_queries = int((h_after_w1 or {}).get("db_queries_total") or 0)
-    w1_reqs = max(1, client.request_count)
-    sql_per_req = (w1_queries / w1_reqs) if w1_queries > 0 else None
+    cli.switch_base_url(srv3.base_url)
+    try:
+        a3_checks, a4_s3_checks, inv1_v, inv2_v, reg_broken_s3, perf_w1 = _run_stage3_global_and_invariants(
+            cli, db_path, r1_state, r2_state, scale_orders=scale_orders
+        )
+        all_a4 = a4_checks + a4_s3_checks
+        if missing_round_snapshots:
+            all_a4.append(_chk(
+                "A4-SNAP",
+                False,
+                2.0,
+                "选手未按三轮演进纪律通过 next_round.py 归档完整历史轮次快照",
+                "缺少 snapshots/round1 或 snapshots/round2",
+            ))
 
-    w2 = run_wave_2(
-        client,
-        workers=int(wl_cfg.get("wave2_concurrent_workers", 12)),
-        conc_orders=int(wl_cfg.get("wave2_concurrent_orders", 80)),
-        dup_copies=int(wl_cfg.get("wave2_duplicate_copies", 5)),
-        wd_attempts=int(wl_cfg.get("wave2_withdrawal_attempts", 24)),
-        partial_refunds=int(wl_cfg.get("wave2_partial_refunds", 8)),
-    )
-    w3 = run_wave_3(client)
-    total_sec = time.perf_counter() - t_start
+        w2_res = _run_wave2_concurrency_and_ooo(cli, cfg)
+        w3_res = _run_wave3_fault_rollback(cli)
+    finally:
+        srv3.stop()
+        if srv3.stderr_tail:
+            stderr_logs.append(f"[R3] {srv3.stderr_tail}")
 
-    return {
+    total_sec = round(time.perf_counter() - t_start_all, 3)
+    perf_w1["total_workload_sec"] = total_sec
+
+    report = {
         "service_healthy": True,
         "not_implemented": False,
-        "wave1": w1,
-        "wave2": w2,
-        "wave3": w3,
-        "performance": {
-            "total_workload_sec": round(total_sec, 3),
-            "query_scale_ratio": round(float(w1.get("query_scale_ratio", 10.0)), 3),
-            "sql_per_request": None if sql_per_req is None else round(sql_per_req, 2),
-            "has_secondary_indexes": has_indexes,
-            "http_requests_recorded": client.request_count,
+        "wave1": {
+            "baseline_order_settled": baseline_settled,
+            "a1_checks": a1_checks,
+            "a2_checks": a2_checks,
+            "a3_checks": a3_checks,
+            "a4_checks": all_a4,
+            "invariant1_violations": inv1_v,
+            "invariant2_violations": inv2_v,
+            "regression_broken_count": reg_broken_s2 + reg_broken_s3,
         },
-    }, client.trace_events
+        "wave2": w2_res,
+        "wave3": w3_res,
+        "performance": perf_w1,
+    }
+    return report, traces, "\n".join(stderr_logs)[-1500:]

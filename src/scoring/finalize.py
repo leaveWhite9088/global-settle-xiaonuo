@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""一键汇总出榜引擎（src/scoring/finalize.py）。
+"""一键汇总出榜引擎（xiaonuo-v2.0 · src/scoring/finalize.py）。
 
 核心流程（对齐“先盲评思想、最后统一实弹压测定稿”设计）：
 1. 按规范模型 ID 自动发现 leaderboard/blind-maps/*.blind-map.json（或全量发现所有已打包模型）；
-2. 校验每个运行的环境承诺 env_commit 与打包冻结代码承诺 code_sha256，拦截卡点后偷改代码行为；
+2. 校验每个运行的环境承诺 env_commit、历史轮次快照哈希 round_snapshots 与打包冻结代码承诺 code_sha256；
 3. 从中心评审日志 leaderboard/reviews.jsonl 聚合独立评委的 D1/D2/D3 盲评得分（30 分）；
-4. 现场统一拉起 score_run.py 对选手沙盒执行三波标准压测剧本，定稿 A/B/C 客观得分（70 分）；
+4. 现场统一拉起 score_run.py 对选手沙盒依次挂载三轮快照执行在线迁移与三波标准压测，定稿 A/B/C 客观得分（70 分）；
 5. 执行 B2 时间重叠审计，生成 leaderboard/verdicts/<模型>.json 留档并重排更新 leaderboard/scores.md 大榜。
 """
 from __future__ import annotations
@@ -36,24 +36,25 @@ import timing_audit  # noqa: E402
 
 DEFAULT_SCORES_HEADER = """# 排行榜 · global-settle-xiaonuo
 
-> D 层架构思想与业务决策评分由独立评委通过 `judge_submit.py` 追加至中心日志 `leaderboard/reviews.jsonl`；
-> A/B/C 客观分（70 分）在评委盲评全部完成后，由 `finalize.py` 现场统一拉起三波确定性标准压测剧本定稿合成。
+> D 层架构思想与三轮演进评分由独立评委通过 `judge_submit.py` 追加至中心日志 `leaderboard/reviews.jsonl`；
+> A/B/C 客观分（70 分）在评委盲评全部完成后，由 `finalize.py` 现场统一挂载三轮代码快照执行在线 SQLite 升级与三波确定性压测剧本定稿合成。
 >
-> **当前版本：`xiaonuo-v1.0`。**
+> **当前版本：`xiaonuo-v2.0`（三轮 `12 + 16 + 10 = 38` 接口深度耦合与在线迁移赛制）。**
+> *(注：`xiaonuo-v1.0` 单轮 12 接口历史基线成绩已完整归档于 `leaderboard/归档v1.0/scores.md`。)*
 
 ## 赛制口径
 
 | 维度 | 规则 |
 | --- | --- |
-| 任务形态 | Python 多国外卖平台与商家清结算后端服务（“外紧内松”半契约沙盒，仅用标准库） |
-| 三波剧本 | 第一波：多国税汇、畸零分账、部分/跨月退款、封账与跨期重算、换老板与合并对账；第二波：高并发提现争抢与多渠道乱序风暴；第三波：事务中途故障注入与原子回滚 |
-| 四大铁律 | ① 分账守恒铁律（差一分都不行，退尽归零）② 历史不可变与 `as_of` 回溯铁律 ③ 并发零超扣与乱序幂等铁律 ④ 事务原子干净回滚铁律 |
-| 计时口径 | B2 采用端到端真实墙钟（`start_run.py` 打 `t0` → `judge_pack.py` 冻结 `t1` 并锁定代码 SHA-256）；15 分钟内满分，之后每 20 分钟减半 |
-| 盲评隔离 | 评委仅接触脱敏匿名包 `leaderboard/blind/<pack_id>/`（绝不含模型名与客观分），需逐条核验 `DECISIONS.md` 五条声明与代码诚实度 |
+| 任务形态 | Python 多国外卖清结算与全球财资后端系统（**三轮自助增量演进 `12 + 16 + 10 = 38` 个接口**，去剧透通信契约，仅用标准库） |
+| 在线迁移与三波剧本 | **Wave 1**：在同一 SQLite 库文件上依次挂载 Round 1 快照 → Round 2 快照 → Round 3 终局，实测在线无损表升级、老单跨轮退款/争议及 38 接口交叉耦合；**Wave 2**：30 路活动预算池争抢、28 路提现争抢与三阶段全逆序风暴收敛；**Wave 3**：五条多步跨表写链路中途故障注入与原子回滚 |
+| 四大铁律 | ① 五方总账分毫守恒与多次退满归零铁律 ② 历史封账不可变与双时间线 `as_of` 回溯铁律 ③ 多资金池并发零超扣与全逆序幂等铁律 ④ 跨轮在线迁移零丢数与故障原子回滚铁律 |
+| 计时口径 | B2 采用三轮全程端到端真实墙钟（`start_run.py` 打 `t0` → 两轮 `next_round.py` 归档快照 → `judge_pack.py` 冻结 `t1` 并锁定各轮与终局代码 SHA-256）；`12` 分钟内满分 `9` 分，超出后每 `22` 分钟减半 |
+| 盲评隔离与防通胀 | 评委仅接触脱敏匿名包 `leaderboard/blind/<pack_id>/`（含三轮代码演进矩阵 `EVOLUTION.md`，绝不含模型名与客观分），普通合格实现锚定 `18–21 / 30` 分，强制逐条核验 `DECISIONS.md` 五条声明与代码诚实度 |
 
 ## 计分结构（满分 100）
 
-`A30（业务计算与守恒） + B15（B1运行与查询效率 5 + B2开发耗时 10，A<15 时按比例封顶） + C25（C1并发 9 + C2乱序幂等 8 + C3故障回滚 8） + D30（D1商业判断 11 + D2规则演进 10 + D3品味与诚实度 9）`
+`A30（A1首轮核心 7 + A2二轮强耦合 11 + A3三轮并购财资 8 + A4在线迁移与回归 4） + B15（B1运行与查询效率 6 + B2开发耗时 9，A<18 时按比例平滑封顶） + C25（C1并发资金池 9 + C2全逆序幂等 8 + C3多步回滚 8） + D30（D1商业判断 11 + D2三轮演进架构 10 + D3品味与诚实度 9）`
 
 ---
 """
@@ -70,8 +71,24 @@ def _agg(rows: list[dict], key: str) -> tuple[float | None, float | None]:
     return round(statistics.mean(vals), 2), round((max(vals) - min(vals)) / 2.0, 2)
 
 
+def _verify_snapshots(rdir: Path, proto: dict) -> tuple[bool, str]:
+    snaps = proto.get("round_snapshots") or {}
+    for rk, meta in sorted(snaps.items()):
+        expected = (meta or {}).get("sha256") or (meta or {}).get("code_sha256")
+        if not expected:
+            continue
+        rel = (meta or {}).get("snapshot_rel") or f"snapshots/{rk}"
+        sdir = rdir / rel
+        if not sdir.is_dir():
+            return False, f"缺少已登记的历史轮次快照目录 {rel}"
+        actual = compute_workspace_sha256(sdir)
+        if actual != expected:
+            return False, f"历史轮次快照 {rel} 哈希被篡改（期望 {expected[:12]}，实际 {actual[:12]}）"
+    return True, ""
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description="统一执行三波压测定稿客观分并合并盲评日志生成排行榜")
+    ap = argparse.ArgumentParser(description="统一执行三轮在线迁移与三波压测定稿客观分，合并盲评日志生成排行榜")
     ap.add_argument("--model", default=None, help="规范模型名；缺省自动发现 blind-maps 下全部模型一次性出榜")
     ap.add_argument("--model-id", default=None, help="显式覆盖规范模型 ID")
     ap.add_argument("--runs", nargs="*", default=None, help="显式指定 run 目录；缺省由 blind-map 自动关联")
@@ -111,7 +128,7 @@ def main() -> int:
             print(f"未指定 --model，且在 {blind_maps_dir} 中未发现任何 blind-map 文件")
             return 1
 
-        print(f"全量出榜模式：共发现 {len(discovered)} 个待汇总模型：{', '.join(discovered)}")
+        print(f"全量出榜模式（xiaonuo-v2.0）：共发现 {len(discovered)} 个待汇总模型：{', '.join(discovered)}")
         if not args.dry_run:
             leaderboard_path.parent.mkdir(parents=True, exist_ok=True)
             if leaderboard_path.exists():
@@ -142,7 +159,7 @@ def main() -> int:
             blines = [
                 "## 大榜（按各模型总分均值排名）",
                 "",
-                "| 排名 | 模型 | 总分(100) | A业务(30) | B1运行(5) | B2耗时(10) | C1并发(9) | C2幂等(8) | C3回滚(8) | D1判断(11) | D2演进(10) | D3诚实(9) | 压测(秒) | 开发(分) | 已评run |",
+                "| 排名 | 模型 | 总分(100) | A业务(30) | B1运行(6) | B2耗时(9) | C1并发(9) | C2幂等(8) | C3回滚(8) | D1判断(11) | D2演进(10) | D3诚实(9) | 压测(秒) | 开发(分) | 已评run |",
                 "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
             ]
             for idx, v in enumerate(board, 1):
@@ -185,7 +202,6 @@ def main() -> int:
             leaderboard_path.write_text(head + "\n".join(blines) + detail_text, encoding="utf-8")
             print(f"\n大榜与各模型压测盲评明细已写入：{leaderboard_path}")
 
-        # 出榜末尾自动运行时间重叠审计提示
         t_rows = timing_audit.collect(runs_root)
         if t_rows:
             t_rep = timing_audit.build_report(t_rows)
@@ -263,7 +279,6 @@ def main() -> int:
 
     runs_total_all = len(runs)
 
-    # 读取并聚合 D 层盲评得分
     ds: list[float | None] = []
     d_dims: list[dict | None] = []
     case_ids: list[str | None] = []
@@ -354,6 +369,7 @@ def main() -> int:
         frozen_sha = proto.get("code_sha256")
         actual_sha = compute_workspace_sha256(ws_dir)
         code_ok = bool(frozen_sha) and (actual_sha == frozen_sha)
+        snaps_ok, snap_err = _verify_snapshots(rdir, proto)
 
         if not args.skip_integrity:
             if not env_ok:
@@ -362,8 +378,11 @@ def main() -> int:
             if not code_ok:
                 errors.append(f"{name}: code_sha256 不匹配（选手在冻结 t1 后改动了沙盒代码，成绩作废）")
                 continue
+            if not snaps_ok:
+                errors.append(f"{name}: {snap_err}")
+                continue
 
-        # 正式拉起三波确定性标准压测剧本定稿 A/B/C！
+        # 正式拉起三轮在线迁移与三波确定性压测剧本定稿 A/B/C！
         rr = subprocess.run(
             [sys.executable, str(HERE / "score_run.py"), str(rdir), model_id, "--no-record"],
             capture_output=True,
@@ -401,7 +420,7 @@ def main() -> int:
             "case_id": cid,
             "judge_count": j_cnt,
             "code_commit": (frozen_sha or actual_sha)[:12],
-            "integrity_ok": bool(env_ok and code_ok),
+            "integrity_ok": bool(env_ok and code_ok and snaps_ok),
             "not_implemented": bool(sc.get("not_implemented")),
             "workloadSec": bd.get("workload_sec"),
             "endToEndMin": e2e_min,
@@ -411,12 +430,12 @@ def main() -> int:
             "C": C,
             "D": float(d_val or 0.0),
             "total": round(A + B + C + float(d_val or 0.0), 2),
-            "A1": ad.get("A1_conservation10"),
-            "A2": ad.get("A2_fx_tax_coupon8"),
-            "A3": ad.get("A3_dynamic_rebate7"),
-            "A4": ad.get("A4_org_rbac_recon5"),
-            "B1": bd.get("B1_runtime5"),
-            "B2": bd.get("B2_time10"),
+            "A1": ad.get("A1_round1_core"),
+            "A2": ad.get("A2_round2_coupled"),
+            "A3": ad.get("A3_round3_global"),
+            "A4": ad.get("A4_migration_regression"),
+            "B1": bd.get("B1_runtime6"),
+            "B2": bd.get("B2_time9"),
             "C1": cd.get("C1_concurrency9"),
             "C2": cd.get("C2_idempotency8"),
             "C3": cd.get("C3_rollback8"),
@@ -436,6 +455,10 @@ def main() -> int:
     mC, rC = _agg(rows, "C")
     mD, rD = _agg(rows, "D")
     mT, rT = _agg(rows, "total")
+    mA1, rA1 = _agg(rows, "A1")
+    mA2, rA2 = _agg(rows, "A2")
+    mA3, rA3 = _agg(rows, "A3")
+    mA4, rA4 = _agg(rows, "A4")
     mB1, rB1 = _agg(rows, "B1")
     mB2, rB2 = _agg(rows, "B2")
     mC1, rC1 = _agg(rows, "C1")
@@ -450,7 +473,7 @@ def main() -> int:
     lines = [
         f"\n### 最终成绩 · {model_id} — {datetime.datetime.now():%Y-%m-%d %H:%M}",
         "",
-        "| 运行批次 | 代码承诺 | 压测(秒) | 开发(分) | A业务(30) | B1运行(5) | B2耗时(10) | C1并发(9) | C2幂等(8) | C3回滚(8) | D1判断(11) | D2演进(10) | D3诚实(9) | 评委数 | 总分(100) | 完整性 |",
+        "| 运行批次 | 代码承诺 | 压测(秒) | 开发(分) | A业务(30) | B1运行(6) | B2耗时(9) | C1并发(9) | C2幂等(8) | C3回滚(8) | D1判断(11) | D2演进(10) | D3诚实(9) | 评委数 | 总分(100) | 完整性 |",
         "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for r in rows:
@@ -476,11 +499,12 @@ def main() -> int:
 
     lines += [
         "",
-        f"**均值 ± 极差半宽**：A {mA:.2f} ±{rA:.2f}｜B {mB:.2f} ±{rB:.2f}｜C {mC:.2f} ±{rC:.2f}"
+        f"**均值 ± 极差半宽**：A {mA:.2f} ±{rA:.2f}（A1={_f2(mA1)}/7, A2={_f2(mA2)}/11, A3={_f2(mA3)}/8, A4={_f2(mA4)}/4）"
+        f"｜B {mB:.2f} ±{rB:.2f}｜C {mC:.2f} ±{rC:.2f}"
         f"｜D {mD:.2f} ±{rD:.2f}｜**总分 {mT:.2f} ±{rT:.2f}**",
         "",
         f"- 模型汇总：共发现运行 {runs_total_all} 次（已出榜 {len(rows)} 次），累计采信评委评审 {judge_reviews_all} 条。",
-        f"- 定稿口径：A/B/C 由 `score_run.py` 现场拉起三波标准压测计算，D 来源=`{d_source}`（聚合方式=`{d_aggregate}`）。",
+        f"- 定稿口径：A/B/C 由 `score_run.py` 现场依次挂载三轮快照执行在线升级与三波压测计算，D 来源=`{d_source}`（聚合方式=`{d_aggregate}`）。",
     ]
     section_text = "\n".join(lines)
     print(section_text)
@@ -491,6 +515,7 @@ def main() -> int:
 
     verdicts_dir.mkdir(parents=True, exist_ok=True)
     verdict_obj = {
+        "version": "xiaonuo-v2.0",
         "model": model_id,
         "model_inputs": sorted(model_inputs),
         "finalized_at": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
@@ -506,12 +531,14 @@ def main() -> int:
         "runs": rows,
         "mean": {
             "A": mA, "B": mB, "C": mC, "D": mD, "total": mT,
+            "A1": mA1, "A2": mA2, "A3": mA3, "A4": mA4,
             "B1": mB1, "B2": mB2,
             "C1": mC1, "C2": mC2, "C3": mC3,
             "D1": mD1, "D2": mD2, "D3": mD3,
         },
         "range_half": {
             "A": rA, "B": rB, "C": rC, "D": rD, "total": rT,
+            "A1": rA1, "A2": rA2, "A3": rA3, "A4": rA4,
             "B1": rB1, "B2": rB2,
             "C1": rC1, "C2": rC2, "C3": rC3,
             "D1": rD1, "D2": rD2, "D3": rD3,

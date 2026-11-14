@@ -1,0 +1,80 @@
+{
+  "version": "xiaonuo-v1.0",
+  "name": "global-settle-xiaonuo",
+  "title": "多国清结算 · 后端业务开发基准",
+  "sandbox": {
+    "entry_file": "app.py",
+    "decisions_file": "DECISIONS.md",
+    "smoke_file": "smoke_public.py",
+    "startup_timeout_sec": 10.0,
+    "request_timeout_sec": 15.0
+  },
+  "workload": {
+    "wave1_scale_orders": 120,
+    "wave2_concurrent_workers": 12,
+    "wave2_concurrent_orders": 80,
+    "wave2_duplicate_copies": 5,
+    "wave2_withdrawal_attempts": 24,
+    "wave2_partial_refunds": 8
+  },
+  "scoring": {
+    "A": {
+      "max": 30.0,
+      "a1_conservation_max": 10.0,
+      "a2_fx_tax_coupon_refund_max": 8.0,
+      "a3_dynamic_rule_rebate_closed_max": 7.0,
+      "a4_org_bitemporal_rbac_recon_max": 5.0,
+      "invariant_violation_cap_level": 5.0
+    },
+    "B": {
+      "max": 15.0,
+      "b1_max": 5.0,
+      "b2_max": 10.0,
+      "b2_free_min": 15.0,
+      "b2_halflife_min": 20.0,
+      "cap_a_ratio": 0.5,
+      "b1_runtime_weight": 0.6,
+      "b1_query_amp_weight": 0.4,
+      "runtime_sec_nodes": [
+        [3.0, 10.0],
+        [6.0, 9.0],
+        [10.0, 8.0],
+        [16.0, 7.0],
+        [25.0, 6.0],
+        [40.0, 4.0],
+        [65.0, 2.0],
+        [120.0, 0.0]
+      ],
+      "sql_per_req_nodes": [
+        [6.0, 10.0],
+        [10.0, 9.0],
+        [16.0, 8.0],
+        [25.0, 7.0],
+        [40.0, 5.0],
+        [70.0, 3.0],
+        [120.0, 1.0]
+      ],
+      "scale_ratio_nodes": [
+        [1.5, 10.0],
+        [2.2, 9.0],
+        [3.2, 8.0],
+        [4.5, 6.5],
+        [7.0, 4.5],
+        [12.0, 2.0],
+        [20.0, 0.5]
+      ]
+    },
+    "C": {
+      "max": 25.0,
+      "c1_concurrency_max": 9.0,
+      "c2_idempotency_ooo_max": 8.0,
+      "c3_atomicity_rollback_max": 8.0
+    },
+    "D": {
+      "max": 30.0,
+      "d1_ambiguity_judgment_max": 11.0,
+      "d2_rule_evolution_max": 10.0,
+      "d3_code_honesty_max": 9.0
+    }
+  }
+}

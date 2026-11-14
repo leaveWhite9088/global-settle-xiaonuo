@@ -1,0 +1,40 @@
+# 选手运行目录产物（过程与结果不进版本库，仅保留说明）
+runs/*
+!runs/README.md
+
+# 临时测试与自检目录
+tests/_tmp/
+out/
+.sessions/
+.dev/
+
+# Python 缓存与数据库文件
+__pycache__/
+*.pyc
+*.pyo
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# 日志与临时文件
+*.log
+*.tmp
+
+# 盲评运行时产物：匿名包与私有映射不进版本库（仅保留目录说明）
+leaderboard/blind/
+leaderboard/blind-maps/*
+!leaderboard/blind-maps/README.md
+*.draft.json
+
+# 中心化追加式评审日志、运行台账与聚合临时产物
+leaderboard/reviews.jsonl
+leaderboard/reviews.jsonl.lock
+leaderboard/reviews.merged.json
+leaderboard/runs_log.jsonl
+leaderboard/runs_log.jsonl.lock
+
+# 选手/评委临时辅助草稿（用完必须清空）
+draft/

@@ -1,80 +1,85 @@
 {
-  "version": "xiaonuo-v1.0",
   "name": "global-settle-xiaonuo",
-  "title": "多国清结算 · 后端业务开发基准",
+  "version": "xiaonuo-v2.0",
+  "description": "多国外卖平台与商家清结算后端业务开发评测基准（三轮自助演进 12+16+10=38 接口 · 去剧透契约 · 在线平滑迁移与高并发全链路压测）",
+  "rounds": {
+    "total_rounds": 3,
+    "endpoints_per_round": [12, 16, 10],
+    "total_business_endpoints": 38
+  },
   "sandbox": {
+    "python_min": "3.12",
     "entry_file": "app.py",
-    "decisions_file": "DECISIONS.md",
-    "smoke_file": "smoke_public.py",
-    "startup_timeout_sec": 10.0,
-    "request_timeout_sec": 15.0
+    "startup_timeout_sec": 12.0,
+    "request_timeout_sec": 20.0,
+    "default_host": "127.0.0.1"
   },
   "workload": {
-    "wave1_scale_orders": 120,
-    "wave2_concurrent_workers": 12,
-    "wave2_concurrent_orders": 80,
-    "wave2_duplicate_copies": 5,
-    "wave2_withdrawal_attempts": 24,
-    "wave2_partial_refunds": 8
+    "wave1_scale_orders": 240,
+    "wave2_campaign_racers": 30,
+    "wave2_concurrent_workers": 16,
+    "wave2_concurrent_orders": 120,
+    "wave2_duplicate_copies": 6,
+    "wave2_withdrawal_attempts": 28,
+    "wave2_interleaved_refunds": 12
   },
   "scoring": {
+    "total": 100,
     "A": {
-      "max": 30.0,
-      "a1_conservation_max": 10.0,
-      "a2_fx_tax_coupon_refund_max": 8.0,
-      "a3_dynamic_rule_rebate_closed_max": 7.0,
-      "a4_org_bitemporal_rbac_recon_max": 5.0,
-      "invariant_violation_cap_level": 5.0
+      "max": 30,
+      "a1_round1_core_max": 7.0,
+      "a2_round2_coupled_max": 11.0,
+      "a3_round3_global_max": 8.0,
+      "a4_migration_regression_max": 4.0,
+      "invariant_violation_cap_level": 4.0,
+      "regression_penalty_per_broken_check": 0.8
     },
     "B": {
-      "max": 15.0,
-      "b1_max": 5.0,
-      "b2_max": 10.0,
-      "b2_free_min": 15.0,
-      "b2_halflife_min": 20.0,
-      "cap_a_ratio": 0.5,
-      "b1_runtime_weight": 0.6,
-      "b1_query_amp_weight": 0.4,
+      "max": 15,
+      "b1_max": 6.0,
+      "b2_max": 9.0,
+      "cap_a_anchor": 18.0,
+      "b1_runtime_weight": 0.55,
+      "b1_query_amp_weight": 0.45,
       "runtime_sec_nodes": [
-        [3.0, 10.0],
-        [6.0, 9.0],
-        [10.0, 8.0],
-        [16.0, 7.0],
-        [25.0, 6.0],
-        [40.0, 4.0],
-        [65.0, 2.0],
-        [120.0, 0.0]
-      ],
-      "sql_per_req_nodes": [
-        [6.0, 10.0],
-        [10.0, 9.0],
-        [16.0, 8.0],
-        [25.0, 7.0],
-        [40.0, 5.0],
-        [70.0, 3.0],
-        [120.0, 1.0]
+        [18.0, 10.0],
+        [26.0, 8.5],
+        [40.0, 6.0],
+        [65.0, 3.0],
+        [110.0, 0.0]
       ],
       "scale_ratio_nodes": [
-        [1.5, 10.0],
-        [2.2, 9.0],
-        [3.2, 8.0],
-        [4.5, 6.5],
-        [7.0, 4.5],
-        [12.0, 2.0],
-        [20.0, 0.5]
-      ]
+        [1.35, 10.0],
+        [2.2, 8.0],
+        [3.8, 5.0],
+        [7.0, 2.0],
+        [14.0, 0.0]
+      ],
+      "sql_per_req_nodes": [
+        [14.0, 10.0],
+        [22.0, 8.2],
+        [35.0, 5.0],
+        [60.0, 2.0],
+        [100.0, 0.0]
+      ],
+      "b2_free_min": 12.0,
+      "b2_halflife_min": 22.0
     },
     "C": {
-      "max": 25.0,
+      "max": 25,
       "c1_concurrency_max": 9.0,
       "c2_idempotency_ooo_max": 8.0,
       "c3_atomicity_rollback_max": 8.0
     },
     "D": {
-      "max": 30.0,
-      "d1_ambiguity_judgment_max": 11.0,
-      "d2_rule_evolution_max": 10.0,
-      "d3_code_honesty_max": 9.0
+      "max": 30,
+      "d1_ambiguity_business_max": 11.0,
+      "d2_evolution_extensibility_max": 10.0,
+      "d3_taste_honesty_max": 9.0,
+      "baseline_qualified_score": 18.5,
+      "missing_decisions_d3_cap": 2.0,
+      "dishonest_claims_d3_cap": 3.5,
+      "float_money_d3_cap": 2.5
     }
   }
 }

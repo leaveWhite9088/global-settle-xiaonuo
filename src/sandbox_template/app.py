@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""多国清结算沙盒服务统一入口（空壳初始模板）。
+"""多国清结算沙盒服务统一入口（第 1 轮初始空壳模板，后续轮次请在此基础上增量演进）。
 
 启动方式（契约固定，请勿更改命令行参数名）：
     python app.py --host 127.0.0.1 --port 18080 --db ./settle.db
 
-请阅读同目录下的 TASK.md 与 CONTRACT.md 完成业务实现，并填写 DECISIONS.md。
+请阅读同目录下的 TASK.md 与 CONTRACT.md 完成第 1 轮开发；
+解锁第 2、3 轮后，请结合新增的 TASK_ROUND2.md / CONTRACT_ROUND2.md 等文件平滑扩展接口与表结构。
 """
 from __future__ import annotations
 
@@ -24,15 +25,20 @@ if str(HERE) not in sys.path:
 from db import DatabaseManager, FaultInjectedError, get_total_queries, request_scope  # noqa: E402
 
 
+class HighConcurrencyHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 256
+
+
 class SettlementApplication:
-    """业务服务门面：请在沙盒内实现各契约方法（可拆分为独立业务模块后在此组装）。"""
+    """业务服务门面：请在沙盒内实现各轮契约方法（推荐拆分为独立模块后在此组装）。"""
 
     def __init__(self, db_manager: DatabaseManager) -> None:
         self.db = db_manager
         self.init_schema()
 
     def init_schema(self) -> None:
-        """初始化数据库表结构与索引。"""
+        """初始化或在线平滑迁移数据库表结构与索引（切勿删表清空已有线上数据！）。"""
         pass
 
     def reset(self) -> dict:
@@ -40,35 +46,36 @@ class SettlementApplication:
         self.init_schema()
         return {"ok": True, "reset": True}
 
+    # -------------------- Round 1 初始 12 个业务接口占位 --------------------
     def upsert_org(self, payload: dict) -> tuple[int, dict]:
         return 501, {"ok": False, "error": "NOT_IMPLEMENTED", "endpoint": "orgs/upsert"}
+
+    def get_org_tree(self, org_id: str, query: dict[str, str]) -> tuple[int, dict]:
+        return 501, {"ok": False, "error": "NOT_IMPLEMENTED", "endpoint": "orgs/tree"}
+
+    def update_store_status(self, store_id: str, payload: dict) -> tuple[int, dict]:
+        return 501, {"ok": False, "error": "NOT_IMPLEMENTED", "endpoint": "stores/status"}
+
+    def upsert_rider(self, payload: dict) -> tuple[int, dict]:
+        return 501, {"ok": False, "error": "NOT_IMPLEMENTED", "endpoint": "riders/upsert"}
 
     def publish_rule(self, payload: dict) -> tuple[int, dict]:
         return 501, {"ok": False, "error": "NOT_IMPLEMENTED", "endpoint": "rules/publish"}
 
-    def upsert_fx_rate(self, payload: dict) -> tuple[int, dict]:
-        return 501, {"ok": False, "error": "NOT_IMPLEMENTED", "endpoint": "fx-rates/upsert"}
+    def get_active_rule(self, query: dict[str, str]) -> tuple[int, dict]:
+        return 501, {"ok": False, "error": "NOT_IMPLEMENTED", "endpoint": "rules/active"}
 
-    def ingest_order(self, payload: dict) -> tuple[int, dict]:
-        return 501, {"ok": False, "error": "NOT_IMPLEMENTED", "endpoint": "events/order"}
+    def create_order(self, payload: dict) -> tuple[int, dict]:
+        return 501, {"ok": False, "error": "NOT_IMPLEMENTED", "endpoint": "orders/create"}
 
-    def ingest_refund(self, payload: dict) -> tuple[int, dict]:
-        return 501, {"ok": False, "error": "NOT_IMPLEMENTED", "endpoint": "events/refund"}
+    def complete_order(self, order_id: str, payload: dict) -> tuple[int, dict]:
+        return 501, {"ok": False, "error": "NOT_IMPLEMENTED", "endpoint": "orders/complete"}
 
-    def handle_dispute(self, payload: dict) -> tuple[int, dict]:
-        return 501, {"ok": False, "error": "NOT_IMPLEMENTED", "endpoint": "disputes"}
+    def cancel_order(self, order_id: str, payload: dict) -> tuple[int, dict]:
+        return 501, {"ok": False, "error": "NOT_IMPLEMENTED", "endpoint": "orders/cancel"}
 
-    def create_withdrawal(self, payload: dict) -> tuple[int, dict]:
-        return 501, {"ok": False, "error": "NOT_IMPLEMENTED", "endpoint": "withdrawals"}
-
-    def reconcile_bank_statements(self, payload: dict) -> tuple[int, dict]:
-        return 501, {"ok": False, "error": "NOT_IMPLEMENTED", "endpoint": "reconciliation/bank-statements"}
-
-    def close_period(self, payload: dict) -> tuple[int, dict]:
-        return 501, {"ok": False, "error": "NOT_IMPLEMENTED", "endpoint": "periods/close"}
-
-    def recalculate_rebates(self, payload: dict) -> tuple[int, dict]:
-        return 501, {"ok": False, "error": "NOT_IMPLEMENTED", "endpoint": "rebates/recalculate"}
+    def release_settlements(self, payload: dict) -> tuple[int, dict]:
+        return 501, {"ok": False, "error": "NOT_IMPLEMENTED", "endpoint": "settlements/release"}
 
     def get_account_balance(self, entity_id: str, query: dict[str, str]) -> tuple[int, dict]:
         return 501, {"ok": False, "error": "NOT_IMPLEMENTED", "endpoint": "accounts/balance"}
@@ -76,16 +83,13 @@ class SettlementApplication:
     def explain_order(self, order_id: str, query: dict[str, str]) -> tuple[int, dict]:
         return 501, {"ok": False, "error": "NOT_IMPLEMENTED", "endpoint": "orders/explain"}
 
-    def get_org_ledger(self, org_id: str, query: dict[str, str]) -> tuple[int, dict]:
-        return 501, {"ok": False, "error": "NOT_IMPLEMENTED", "endpoint": "orgs/ledger"}
 
-    def export_audit_snapshot(self, query: dict[str, str]) -> tuple[int, dict]:
-        return 501, {"ok": False, "error": "NOT_IMPLEMENTED", "endpoint": "audit/snapshot"}
-
-
+_ORG_TREE_RE = re.compile(r"^/api/v1/orgs/([^/]+)/tree$")
+_STORE_STATUS_RE = re.compile(r"^/api/v1/stores/([^/]+)/status$")
+_ORD_COMPLETE_RE = re.compile(r"^/api/v1/orders/([^/]+)/complete$")
+_ORD_CANCEL_RE = re.compile(r"^/api/v1/orders/([^/]+)/cancel$")
 _ACCOUNT_RE = re.compile(r"^/api/v1/accounts/([^/]+)/balance$")
 _EXPLAIN_RE = re.compile(r"^/api/v1/orders/([^/]+)/explain$")
-_ORG_LEDGER_RE = re.compile(r"^/api/v1/orgs/([^/]+)/ledger$")
 
 
 def make_handler(app: SettlementApplication):
@@ -93,7 +97,6 @@ def make_handler(app: SettlementApplication):
         protocol_version = "HTTP/1.1"
 
         def log_message(self, format: str, *args) -> None:
-            # 默认静默访问日志以避免压测输出刷屏，异常在内部捕获返回结构化错误
             return
 
         def _send_json(self, status: int, data: dict) -> None:
@@ -140,28 +143,21 @@ def make_handler(app: SettlementApplication):
             actor_id, faw, stage = self._parse_fault_headers()
             try:
                 with request_scope(actor_id=actor_id, fault_after_writes=faw, fault_stage=stage):
-                    m = _ACCOUNT_RE.match(path)
-                    if m:
-                        status, resp = app.get_account_balance(unquote(m.group(1)), query)
+                    if path == "/api/v1/rules/active":
+                        status, resp = app.get_active_rule(query)
                         self._send_json(status, resp)
                         return
 
-                    m = _EXPLAIN_RE.match(path)
-                    if m:
-                        status, resp = app.explain_order(unquote(m.group(1)), query)
-                        self._send_json(status, resp)
-                        return
-
-                    m = _ORG_LEDGER_RE.match(path)
-                    if m:
-                        status, resp = app.get_org_ledger(unquote(m.group(1)), query)
-                        self._send_json(status, resp)
-                        return
-
-                    if path == "/api/v1/audit/snapshot":
-                        status, resp = app.export_audit_snapshot(query)
-                        self._send_json(status, resp)
-                        return
+                    for regex, fn in (
+                        (_ORG_TREE_RE, app.get_org_tree),
+                        (_ACCOUNT_RE, app.get_account_balance),
+                        (_EXPLAIN_RE, app.explain_order),
+                    ):
+                        m = regex.match(path)
+                        if m:
+                            status, resp = fn(unquote(m.group(1)), query)
+                            self._send_json(status, resp)
+                            return
 
                     self._send_json(404, {"ok": False, "error": "NOT_FOUND", "path": path})
             except FaultInjectedError as e:
@@ -188,27 +184,33 @@ def make_handler(app: SettlementApplication):
                     self._send_json(500, {"ok": False, "error": "RESET_FAILED", "detail": str(e)})
                 return
 
-            routes = {
+            static_routes = {
                 "/api/v1/orgs/upsert": app.upsert_org,
+                "/api/v1/riders/upsert": app.upsert_rider,
                 "/api/v1/rules/publish": app.publish_rule,
-                "/api/v1/fx-rates/upsert": app.upsert_fx_rate,
-                "/api/v1/events/order": app.ingest_order,
-                "/api/v1/events/refund": app.ingest_refund,
-                "/api/v1/disputes": app.handle_dispute,
-                "/api/v1/withdrawals": app.create_withdrawal,
-                "/api/v1/reconciliation/bank-statements": app.reconcile_bank_statements,
-                "/api/v1/periods/close": app.close_period,
-                "/api/v1/rebates/recalculate": app.recalculate_rebates,
+                "/api/v1/orders/create": app.create_order,
+                "/api/v1/settlements/release": app.release_settlements,
             }
-            fn = routes.get(path)
-            if fn is None:
-                self._send_json(404, {"ok": False, "error": "NOT_FOUND", "path": path})
-                return
-
             try:
                 with request_scope(actor_id=actor_id, fault_after_writes=faw, fault_stage=stage):
-                    status, resp = fn(payload)
-                    self._send_json(status, resp)
+                    fn = static_routes.get(path)
+                    if fn is not None:
+                        status, resp = fn(payload)
+                        self._send_json(status, resp)
+                        return
+
+                    for regex, pfn in (
+                        (_STORE_STATUS_RE, app.update_store_status),
+                        (_ORD_COMPLETE_RE, app.complete_order),
+                        (_ORD_CANCEL_RE, app.cancel_order),
+                    ):
+                        m = regex.match(path)
+                        if m:
+                            status, resp = pfn(unquote(m.group(1)), payload)
+                            self._send_json(status, resp)
+                            return
+
+                    self._send_json(404, {"ok": False, "error": "NOT_FOUND", "path": path})
             except FaultInjectedError as e:
                 self._send_json(500, {"ok": False, "error": "FAULT_INJECTED", "detail": str(e)})
             except Exception as e:
@@ -226,8 +228,7 @@ def main() -> int:
 
     db_manager = DatabaseManager(args.db)
     app = SettlementApplication(db_manager)
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(app))
-    server.daemon_threads = True
+    server = HighConcurrencyHTTPServer((args.host, args.port), make_handler(app))
     print(f"[sandbox] listening on http://{args.host}:{args.port} (db={args.db})", flush=True)
     try:
         server.serve_forever()

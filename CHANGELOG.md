@@ -1,5 +1,17 @@
 # CHANGELOG
 
+## xiaonuo-v2.0.1 (2026-11-19)
+
+- **客观分与盲评分物理分离存储、独立防篡改核验（`objective_cache.py`、`score_run.py`、`judge_pack.py`、`isolation_audit.py`）**：
+  - 严格禁止选手阶段预生成或伪造最终官方得分：未完成 `judge_pack.py` 冻结的运行目录拒绝生成官方客观分，交卷打包前若存在伪造评分文件直接拦截，且客观分记录严禁混入任何盲评字段；
+  - 支持同一模型多局增量打包与归并汇总，出榜时完整保留每一局成绩明细，并在总榜按该模型多局的算术平均数排名（修复单模型 `--model` 汇总重复追加段落问题）。
+- **客观评分双指纹防篡改缓存机制（`finalize.py`、`objective_cache.py`）**：
+  - 官方客观评分定稿时在独立缓存 `leaderboard/objective-cache/<run>.json` 与运行评分结果中同步记录两项校验指纹——当前评分配置与客观评分脚本整体哈希（`scoring_sha256`）、该局冻结交付物与计时快照整体哈希（`deliverable_sha256`）——以及防篡改摘要（`objective_digest`）；
+  - 后续执行 `finalize.py` 时先核验双指纹与防篡改摘要：未发生变化时直接秒级复用已定稿客观分，仅对新增或发生变动的局重跑客观评测；同时新增 `--force-rescore`（别名 `--recompute-objective` / `--no-cache`）开关支持按需全量重跑。
+- **盲评支持随时重评且实时生效（`judge_submit.py`、`review_log.py`、`finalize.py`）**：
+  - 缓存仅限客观分，彻底杜绝盲评结果缓存；`judge_submit.py` 新增 `--update`（别名 `--supersede` / `--rejudge`）支持评委追加重评版本覆盖本人旧分（同秒追加亦按物理顺序保证最新记录生效）；
+  - 每次执行 `finalize.py` 均实时重读最新 `leaderboard/reviews.jsonl` 并与已核验客观分即时合成最新总分、裁决留档与排行榜。
+
 ## xiaonuo-v2.0 (2026-11-14)
 
 - **三轮自助增量演进赛制（`12 + 16 + 10 = 38` 个业务接口）**：

@@ -15,16 +15,24 @@ except Exception:
 
 def main() -> int:
     if len(sys.argv) < 2:
-        print("用法: python tests/assert_smoke.py <tmp_dir>")
+        print("用法: python tests/assert_smoke.py <tmp_dir> [--after-rejudge]")
         return 1
     tmp = Path(sys.argv[1]).resolve()
+    after_rejudge = "--after-rejudge" in sys.argv[2:]
 
     stub_sc = json.loads((tmp / "runs" / "EmptyStub" / "评分.json").read_text(encoding="utf-8"))
     assert stub_sc["not_implemented"] is True, f"EmptyStub not_implemented 应为 True: {stub_sc}"
     assert stub_sc["total_objective_70"] == 0.0, f"EmptyStub 客观分应为 0.0: {stub_sc}"
+    assert stub_sc.get("official_finalized") is True, "EmptyStub 必须带有官方定稿标记"
+    assert stub_sc.get("scoring_sha256") and stub_sc.get("deliverable_sha256") and stub_sc.get("objective_digest")
 
     ref_sc = json.loads((tmp / "runs" / "RefModel-s1" / "评分.json").read_text(encoding="utf-8"))
     ref_res = json.loads((tmp / "runs" / "RefModel-s1" / "result.json").read_text(encoding="utf-8"))
+    assert ref_sc.get("official_finalized") is True, "RefModel-s1 必须带有官方定稿标记"
+    assert ref_sc.get("scoring_sha256") == ref_res.get("scoring_sha256"), "评分与结果指纹必须一致"
+    assert ref_sc.get("deliverable_sha256") == ref_res.get("deliverable_sha256"), "交付物指纹必须一致"
+    assert "D" not in ref_sc and "D1" not in ref_sc, "客观分文件严禁混入盲评字段"
+    assert (tmp / "objective-cache" / "RefModel-s1.json").exists(), "必须生成独立官方客观分缓存"
     assert ref_res["missing_round_snapshots"] is False, "RefModel-s1 必须包含完整的三轮真实快照"
     assert len(set(ref_res["round_dirs"])) == 3, f"RefModel-s1 应依次挂载 3 个不同快照目录: {ref_res['round_dirs']}"
 
@@ -60,11 +68,24 @@ def main() -> int:
     verdict_ref = json.loads((tmp / "verdicts" / "refmodel.json").read_text(encoding="utf-8"))
     verdict_stub = json.loads((tmp / "verdicts" / "emptystub.json").read_text(encoding="utf-8"))
     assert verdict_ref["mean"]["D"] == 27.75, f"期望 D 均值 27.75, 实际 {verdict_ref}"
-    assert verdict_stub["mean"]["total"] == 1.5, f"期望 EmptyStub 总分 1.50, 实际 {verdict_stub}"
+    expected_stub_total = 2.0 if after_rejudge else 1.5
+    assert verdict_stub["mean"]["total"] == expected_stub_total, (
+        f"期望 EmptyStub 总分 {expected_stub_total:.2f}, 实际 {verdict_stub}"
+    )
+    if after_rejudge:
+        assert verdict_ref["summary"]["objective_cache_hits"] == 1, f"重评后 RefModel 应命中客观缓存: {verdict_ref}"
+        assert verdict_ref["summary"]["objective_evaluated"] == 0, f"重评后 RefModel 不应重跑客观评测: {verdict_ref}"
+        assert verdict_stub["summary"]["objective_cache_hits"] == 1, f"重评后 EmptyStub 应命中客观缓存: {verdict_stub}"
+    else:
+        assert verdict_ref["summary"]["objective_evaluated"] == 1, f"首次汇总 RefModel 应现场实测: {verdict_ref}"
 
     board_md = (tmp / "scores.md").read_text(encoding="utf-8")
     assert "| 1 | refmodel |" in board_md, "大榜排名第一应为 refmodel"
     assert "| 2 | emptystub |" in board_md, "大榜排名第二应为 emptystub"
+    if after_rejudge:
+        assert "| EmptyStub |" in board_md and "**2.00**" in board_md and "| 缓存复用 |" in board_md, (
+            "重评后排行榜必须实时体现新分数与客观分缓存复用状态"
+        )
 
     ref_total = verdict_ref["mean"]["total"]
     stub_total = verdict_stub["mean"]["total"]

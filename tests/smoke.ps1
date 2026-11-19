@@ -181,12 +181,35 @@ try {
         --runs-log $RunsLog
     if ($LASTEXITCODE -ne 0) { throw "finalize.py 全量出榜失败" }
 
-    Write-Host "== [6/6] 严格断言三轮在线迁移与双基线得分 100% 通过 ==" -ForegroundColor Cyan
+    Write-Host "== [6/6] 严格断言三轮在线迁移、双指纹客观缓存与盲评重评实时生效 ==" -ForegroundColor Cyan
     python tests/assert_smoke.py $TmpDir
-    if ($LASTEXITCODE -ne 0) { throw "双基线产物断言失败" }
+    if ($LASTEXITCODE -ne 0) { throw "双基线首次定稿断言失败" }
 
-    # 压测后再次复核隔离与各轮快照哈希未受污染
-    python tools/isolation_audit.py --runs-dir $RunsDir --blind-dir $BlindDir --blind-maps-dir $BlindMapsDir --draft-dir $DraftDir --strict
+    # 模拟评委使用 --update 重评修改 EmptyStub 的 D3（1.0 -> 1.5），验证 finalize.py 秒级复用客观分缓存并实时刷新榜单
+    python src/scoring/judge_submit.py `
+        --pack-dir $stubPackDir --case-id case-01 `
+        --judge-id judge-alpha --judge-model claude-opus `
+        --D1 0.5 --D2 0.0 --D3 1.5 `
+        --evidence "[重评复核 DECISIONS.md 与 code/app.py] 空壳模板按红线微调 D3" `
+        --note "空壳模板未编写任何业务逻辑，重评验证实时刷新" `
+        --review-log $ReviewLog `
+        --update
+    if ($LASTEXITCODE -ne 0) { throw "EmptyStub 评委 --update 重评提交失败" }
+
+    python src/scoring/finalize.py `
+        --runs-dir $RunsDir `
+        --blind-maps-dir $BlindMapsDir `
+        --review-log $ReviewLog `
+        --leaderboard-path $ScoresMd `
+        --verdicts-dir $VerdictsDir `
+        --runs-log $RunsLog
+    if ($LASTEXITCODE -ne 0) { throw "重评后二次 finalize.py 缓存复用汇总失败" }
+
+    python tests/assert_smoke.py $TmpDir --after-rejudge
+    if ($LASTEXITCODE -ne 0) { throw "重评后客观分缓存命中与榜单实时更新断言失败" }
+
+    # 压测后再次复核隔离与各轮快照哈希、客观分防篡改摘要未受污染
+    python tools/isolation_audit.py --runs-dir $RunsDir --blind-dir $BlindDir --blind-maps-dir $BlindMapsDir --draft-dir $DraftDir --objective-cache-dir "$TmpDir/objective-cache" --strict
     if ($LASTEXITCODE -ne 0) { throw "压测后 isolation_audit 复核未通过" }
 
     Remove-Item -Recurse -Force $TmpDir

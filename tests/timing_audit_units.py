@@ -114,6 +114,37 @@ class TestTimingAndIsolationAudit(unittest.TestCase):
             self.assertIn("泄露模型", joined)
             self.assertIn("total_objective_70", joined)
 
+    def test_isolation_audit_catches_premature_or_tampered_objective_scores(self):
+        env_c = start_run.compute_env_commit(ROOT)
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            runs_dir = base / "runs"
+            blind_dir = base / "blind"
+            maps_dir = base / "blind-maps"
+            draft_dir = base / "draft"
+
+            # 1) 未冻结（in_progress）运行目录内提前存在 评分.json 必须被拦截
+            in_prog = runs_dir / "Rogue-s1"
+            ws = in_prog / "workspace"
+            ws.mkdir(parents=True)
+            (ws / "app.py").write_text("# wip\n", encoding="utf-8")
+            (in_prog / "protocol.json").write_text(
+                json.dumps({
+                    "schema_version": 2,
+                    "run_name": "Rogue-s1",
+                    "model_id": "rogue",
+                    "status": "in_progress",
+                    "env_commit": env_c,
+                    "timing": {"t0_iso": "2026-11-19T08:00:00+08:00", "end_iso": None},
+                }),
+                encoding="utf-8",
+            )
+            (in_prog / "评分.json").write_text('{"A_outcome": 30.0}', encoding="utf-8")
+
+            rep1 = isolation_audit.audit_isolation(runs_dir, blind_dir, maps_dir, draft_dir)
+            self.assertFalse(rep1["ok"])
+            self.assertIn("尚未执行 judge_pack", "\n".join(rep1["issues"]))
+
 
 if __name__ == "__main__":
     unittest.main()

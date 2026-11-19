@@ -112,7 +112,7 @@ python tools/start_run.py --model <你的模型名>
 1. 阅读 `<pack_dir>/README.md` 与 `<pack_dir>/RUBRIC.md`；
 2. 阅读 `<pack_dir>/case-01/OVERVIEW.md`、`<pack_dir>/case-01/EVOLUTION.md`（审视 R1→R2→R3 模块演进轨迹）、`<pack_dir>/case-01/DECISIONS.md` 及 `<pack_dir>/case-01/code/` 下的全部源码；
 3. **强制诚实度核查**：从 `DECISIONS.md` 第 4 节挑出 5 条核心实现声明，逐条去 `code/` 中核实真伪（未写说明文档 `D3 ≤ 2.0` 分；`≥2` 条吹牛不符 `D3 ≤ 3.5` 分；用 `float` 算分账金额 `D3 ≤ 2.5` 分）；
-4. 执行 `<pack_dir>/SUBMIT.md` 中的命令将评分追加至中心日志（只写不读，不回显他人分数）：
+4. 执行 `<pack_dir>/SUBMIT.md` 中的命令将评分追加至中心日志（只写不读，不回显他人分数；若评委事后需重评更正本人打分，附加 `--update` 重新提交即可，汇总出榜时实时采信最新记录）：
 
 ```sh
 python src/scoring/judge_submit.py \
@@ -125,27 +125,30 @@ python src/scoring/judge_submit.py \
   --note "指出该作品的最强反证与核心工程短板"
 ```
 
-### 阶段二：盲评全部收齐后，审计并一键压测出榜
+### 阶段二：盲评全部收齐后，审计并一键压测出榜（支持客观分双指纹缓存与盲评实时重算）
 
-等所有被测模型的盲评均已通过 `judge_submit.py` 提交至 `leaderboard/reviews.jsonl` 后，执行收官出榜：
+等被测模型的盲评通过 `judge_submit.py` 提交（或后续追加/修改重评）至 `leaderboard/reviews.jsonl` 后，执行收官出榜：
 
 ```sh
-# 1) 出榜前先做隔离完整性（含三轮快照 SHA-256）与时间重叠审计
+# 1) 出榜前先做隔离完整性（含三轮快照 SHA-256 与客观分防篡改摘要）与时间重叠审计
 python tools/isolation_audit.py --strict
 python tools/timing_audit.py runs --strict
 
 # 2) （可选）预览中心评审日志的聚合情况
 python src/scoring/review_merge.py --log leaderboard/reviews.jsonl --out leaderboard/reviews.merged.json --aggregate mean
 
-# 3) 一键全量实弹压测 + 合成总榜（核心步骤！）
+# 3) 一键汇总出榜（复用未变动局的已定稿客观分，实时读取最新盲评刷新榜单）
 python leaderboard/finalize.py
+
+# 4) （可选）需要忽略缓存全量重跑客观压测时，使用强制重算开关：
+python leaderboard/finalize.py --force-rescore
 ```
 
 `leaderboard/finalize.py` 执行时会依次完成：
-1. 核验每个运行目录的 `env_commit`、三轮历史快照 `round_snapshots` 哈希与终局 `code_sha256`（确保选手在通关或冻结 `t1` 后未偷改代码）；
-2. **现场逐个在同一 SQLite 库上依次拉起 `snapshots/round1 → snapshots/round2 → workspace`（Round 3），运行官方在线平滑升级与三波高耦合压测剧本（`score_run.py`）**，定稿客观分 `A（30）+ B（15）+ C（25）= 70 分`；
-3. 通过私有映射 `leaderboard/blind-maps/` 关联中心日志 `leaderboard/reviews.jsonl` 的 `D（30 分）` 盲评均值；
-4. 覆盖更新总榜 `leaderboard/scores.md` 并留档 `leaderboard/verdicts/<模型>.json`。
+1. 核验每个运行目录的题目契约 `task_commit`、三轮历史快照 `round_snapshots` 哈希与终局 `code_sha256`（严禁选手阶段预生成或事后篡改代码与官方得分）；
+2. **双指纹防篡改客观分缓存核验（`leaderboard/objective-cache/`）**：比对当前评分配置/评分脚本整体指纹（`scoring_sha256`）与该局冻结交付物快照指纹（`deliverable_sha256`）及防篡改摘要（`objective_digest`）——若均未变化则直接秒级复用已定稿客观分 `A（30）+ B（15）+ C（25）= 70 分`，仅对新增或有变动的局拉起 `score_run.py` 执行三轮在线迁移与三波压测（传 `--force-rescore` 可强制全量重跑）；
+3. **绝不缓存盲评结果**：每次执行均实时重新读取中心日志 `leaderboard/reviews.jsonl` 的最新评委打分合成 `D（30 分）`，确保追加评审或修改打分后无需等待客观探针重跑即可实时刷新榜单；
+4. 若同一模型存在多局运行记录，保留每一局完整明细，并在总榜 `leaderboard/scores.md` 按多局**算术平均数**排名，同时更新 `leaderboard/verdicts/<模型>.json`。
 
 ---
 
@@ -154,14 +157,15 @@ python leaderboard/finalize.py
 | 路径 | 写入方 | 允许读取方 | 隔离说明 |
 | --- | --- | --- | --- |
 | `AGENTS.md`（`§0–§1`） | 基准维护 | 所有角色 | 被测试者仅允许读至 `§1` 末尾 |
-| `runs/<名>/workspace/*` | `start_run`、`next_round`、对应选手 | 对应选手、`judge_pack`、`score_run` | 各选手严格限定在各自沙盒内，按轮次渐进解锁任务书 |
+| `runs/<名>/workspace/*` | `start_run`、`next_round`、对应选手 | 对应选手、`judge_pack`、`score_run` | 各选手严格限定在各自沙盒内，严禁混入评分文件 |
 | `runs/<名>/snapshots/round*` | `next_round.py`、`judge_pack.py` | `isolation_audit`、`score_run` | 归档每轮通关时的干净代码快照并锁死 SHA-256 |
-| `runs/<名>/protocol.json` | `start_run`、`next_round`、`judge_pack` | 审计/出榜脚本 | 含 `t0`/`t1`、`current_round`、`round_snapshots`、`env_commit` 与 `code_sha256` |
-| `runs/<名>/{result,评分,audit_report}` | `score_run.py`（出榜时生成） | 出榜汇总阶段 | **盲评期间评委与选手均不可见** |
+| `runs/<名>/protocol.json` | `start_run`、`next_round`、`judge_pack` | 审计/出榜脚本 | 含 `t0`/`t1`、`current_round`、`round_snapshots`、`task_commit` 与 `code_sha256` |
+| `leaderboard/objective-cache/*.json` | `finalize.py` / `score_run.py` | `finalize.py`、`isolation_audit` | 独立存储已定稿客观分与双校验指纹，严禁混入盲评字段 |
+| `runs/<名>/{result,评分,audit_report}` | `score_run.py`（仅冻结后定稿生成） | 出榜汇总阶段 | **选手阶段严禁生成或篡改；盲评期间评委与选手均不可见** |
 | `src/stages/round{2,3}/` | 基准维护 | `next_round.py`（自动解锁时读取） | **严禁选手在未通关前越权直接翻阅** |
 | `leaderboard/blind/<pack_id>/` | `judge_pack.py` | **评委盲评阶段（唯一输入）** | 彻底脱敏，含 `EVOLUTION.md`，不含模型名与任何客观分 |
 | `leaderboard/blind-maps/*.json` | `judge_pack.py` | `finalize.py`（出榜阶段） | **私有映射，盲评阶段严禁读取** |
-| `leaderboard/reviews.jsonl` | `judge_submit.py`（加锁只追加） | `review_merge.py`、`finalize.py` | **评委盲评时只写不读，不回显他人打分** |
+| `leaderboard/reviews.jsonl` | `judge_submit.py`（加锁只追加） | `review_merge.py`、`finalize.py` | **评委盲评时只写不读；支持 `--update` 重评，出榜每次实时重读** |
 | `src/reference_solution/` | 基准维护 | `tests/smoke.ps1` 自检 | 基准 38 接口三阶段参考基线，严禁选手读取或抄袭 |
 
 ```sh
@@ -170,10 +174,10 @@ python tools/start_run.py --model Demo                          # 1. [被测试�
 python runs/Demo/workspace/smoke_public.py                      # 2. [被测试者] 当前轮次累积接口冒烟自检
 python tools/next_round.py --model Demo                         # 3. [被测试者] 归档本轮快照并自助解锁下一轮（执行两次至 R3）
 python src/scoring/judge_pack.py --model Demo                   # 4. [被测试者] 冻结 t1 并生成含 EVOLUTION.md 的匿名包
-python src/scoring/judge_submit.py --pack-dir <包> ...          # 5. [评委] 盲评提交 D1/D2/D3 至中心日志
-python tools/isolation_audit.py --strict                        # 6. [评委/出榜] 隔离与多轮快照防篡改审计
+python src/scoring/judge_submit.py --pack-dir <包> ...          # 5. [评委] 盲评提交 D1/D2/D3（重评更正附加 --update）
+python tools/isolation_audit.py --strict                        # 6. [评委/出榜] 隔离、多轮快照与客观分防篡改审计
 python tools/timing_audit.py runs --strict                      # 7. [评委/出榜] B2 时间重叠审计
-python leaderboard/finalize.py                                  # 8. [评委/出榜] 现场拉起三轮在线迁移与三波压测定稿出榜
+python leaderboard/finalize.py                                  # 8. [评委/出榜] 复用防篡改客观分缓存 + 实时合并最新盲评出榜（加 --force-rescore 强制重跑客观压测）
 pwsh tests/smoke.ps1                                            # 9. [改题维护] 三轮演进双基线全链路自检
 ```
 

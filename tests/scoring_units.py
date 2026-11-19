@@ -4,15 +4,19 @@
 from __future__ import annotations
 
 from pathlib import Path
+import json
+import subprocess
 import sys
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src" / "scoring"))
+sys.path.insert(0, str(ROOT / "tools"))
 
 import metrics  # noqa: E402
 from model_identity import canonical_model_id, matches_batch_run, sanitize_run_name  # noqa: E402
+import objective_cache  # noqa: E402
 import review_log  # noqa: E402
 
 
@@ -181,6 +185,324 @@ class TestModelIdentityAndReviewLog(unittest.TestCase):
             self.assertAlmostEqual(agg[0]["D2"], 8.0)
             self.assertAlmostEqual(agg[0]["D3"], 7.5)
             self.assertAlmostEqual(agg[0]["D"], 24.5)
+
+            # 同评委通过 reject_duplicate=False（对应 judge_submit.py --update）随时重评覆盖本人旧分（同秒亦保证新记录生效）
+            rec1_updated = review_log.append_review(
+                log_file,
+                {
+                    "created_at": rec1["created_at"],
+                    "judge_id": "judge-1",
+                    "judge_model": "opus",
+                    "pack_id": "aabbccddeeff",
+                    "case_id": "case-01",
+                    "D1": 10.5,
+                    "D2": 9.5,
+                    "D3": 8.0,
+                    "evidence": "[重评修正] 复核源码后调增 D1/D2",
+                    "note": "修正初评误判",
+                },
+                reject_duplicate=False,
+            )
+            self.assertEqual(rec1_updated["revision"], 2)
+            self.assertEqual(rec1_updated["supersedes_review_id"], rec1["review_id"])
+            rows2 = review_log.read_reviews(log_file)
+            used2, dup2 = review_log.dedupe_latest(rows2)
+            self.assertEqual(dup2, 1)
+            agg2 = review_log.aggregate_reviews(used2, mode="mean")
+            # judge-1(28.0) + judge-2(23.0) -> 均值 25.5
+            self.assertEqual(agg2[0]["judge_count"], 2)
+            self.assertAlmostEqual(agg2[0]["D"], 25.5)
+
+
+class TestObjectiveCacheAndMultiRunFinalize(unittest.TestCase):
+    def test_objective_cache_fingerprints_and_tamper_guard(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            rdir = base / "runs" / "Demo-s1"
+            ws = rdir / "workspace"
+            ws.mkdir(parents=True)
+            (ws / "app.py").write_text("print('ok')\n", encoding="utf-8")
+            code_sha = objective_cache.compute_workspace_sha256(ws)
+            proto = {
+                "schema_version": 2,
+                "run_name": "Demo-s1",
+                "model_id": "demo",
+                "status": "packed",
+                "code_sha256": code_sha,
+                "round_snapshots": {},
+                "timing": {
+                    "t0_iso": "2026-11-19T08:00:00+08:00",
+                    "end_iso": "2026-11-19T08:10:00+08:00",
+                    "endToEndSeconds": 600.0,
+                    "t0_source": "external",
+                },
+            }
+            (rdir / "protocol.json").write_text(json.dumps(proto), encoding="utf-8")
+
+            scoring_sha = objective_cache.compute_scoring_sha256(ROOT)
+            deliv_sha, deliv_detail = objective_cache.compute_deliverable_sha256(rdir, proto)
+            raw_sc = {
+                "version": "xiaonuo-v2.0",
+                "not_implemented": False,
+                "service_healthy": True,
+                "A_outcome": 25.0,
+                "A_detail": {"A1_round1_core": 7.0, "A2_round2_coupled": 10.0, "A3_round3_global": 5.0, "A4_migration_regression": 3.0},
+                "B_efficiency": 12.0,
+                "B_detail": {"B1_runtime6": 4.0, "B2_time9": 8.0, "workload_sec": 30.0},
+                "C_quality": 20.0,
+                "C_detail": {"C1_concurrency9": 8.0, "C2_idempotency8": 6.0, "C3_rollback8": 6.0},
+                "C_levels": {"C1": 8.89, "C2": 7.5, "C3": 7.5},
+                "total_objective_70": 57.0,
+                "t0_source": "external",
+                "endToEndSeconds": 600.0,
+                "b2_reliable": True,
+            }
+            stamped = objective_cache.stamp_objective_scores(
+                raw_sc,
+                scoring_sha256=scoring_sha,
+                deliverable_sha256=deliv_sha,
+                deliverable_detail=deliv_detail,
+                official_finalized=True,
+                scored_at="2026-11-19T08:20:00+08:00",
+            )
+            cache_file = base / "objective-cache" / "Demo-s1.json"
+            objective_cache.write_objective_cache_file(cache_file, run_name="Demo-s1", model_id="demo", scores=stamped)
+            (rdir / "评分.json").write_text(json.dumps(stamped), encoding="utf-8")
+
+            # 1) 两项指纹均未变化 -> 命中缓存
+            st, res = objective_cache.inspect_objective_cache(
+                rdir, proto, cache_file, expected_scoring_sha=scoring_sha, expected_deliverable_sha=deliv_sha
+            )
+            self.assertEqual(st, "hit")
+            self.assertEqual(res["total_objective_70"], 57.0)
+
+            # 2) 评分脚本/配置指纹变化 -> 缓存安全失效(miss)触发重算
+            st_sc, _ = objective_cache.inspect_objective_cache(
+                rdir, proto, cache_file, expected_scoring_sha="0" * 64, expected_deliverable_sha=deliv_sha
+            )
+            self.assertEqual(st_sc, "miss")
+
+            # 3) 交付物指纹变化 -> 缓存安全失效(miss)触发重算
+            st_dl, _ = objective_cache.inspect_objective_cache(
+                rdir, proto, cache_file, expected_scoring_sha=scoring_sha, expected_deliverable_sha="f" * 64
+            )
+            self.assertEqual(st_dl, "miss")
+
+            # 4) 篡改运行目录 评分.json 分数 -> 立即判定 tampered 阻断
+            tampered_sc = dict(stamped)
+            tampered_sc["A_outcome"] = 30.0
+            tampered_sc["total_objective_70"] = 62.0
+            (rdir / "评分.json").write_text(json.dumps(tampered_sc), encoding="utf-8")
+            st_bad, err_bad = objective_cache.inspect_objective_cache(
+                rdir, proto, cache_file, expected_scoring_sha=scoring_sha, expected_deliverable_sha=deliv_sha
+            )
+            self.assertEqual(st_bad, "tampered")
+            self.assertIn("摘要", str(err_bad))
+
+    def test_contestant_block_multirun_mean_and_realtime_rejudge(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            runs_dir = base / "runs"
+            blind_dir = base / "blind"
+            maps_dir = base / "blind-maps"
+            verdicts_dir = base / "verdicts"
+            cache_dir = base / "objective-cache"
+            review_log_path = base / "reviews.jsonl"
+            runs_log_path = base / "runs_log.jsonl"
+            scores_md = base / "scores.md"
+
+            # 1) 选手阶段未打包前严禁调用 score_run.py 生成官方分数，也严禁伪造 评分.json 后交卷
+            r0 = subprocess.run(
+                [sys.executable, str(ROOT / "tools" / "start_run.py"), "--model", "Alpha-s1",
+                 "--t0", "2026-11-19T08:00:00+08:00", "--runs-dir", str(runs_dir), "--runs-log", str(runs_log_path)],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+            )
+            self.assertEqual(r0.returncode, 0, r0.stdout + r0.stderr)
+
+            premature_score = subprocess.run(
+                [sys.executable, str(ROOT / "src" / "scoring" / "score_run.py"), str(runs_dir / "Alpha-s1"), "alpha"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+            )
+            self.assertNotEqual(premature_score.returncode, 0, "未冻结交付物时 score_run.py 必须拒绝生成官方得分")
+
+            for _ in range(2):
+                adv = subprocess.run(
+                    [sys.executable, str(ROOT / "tools" / "next_round.py"), "--model", "Alpha-s1",
+                     "--runs-dir", str(runs_dir), "--runs-log", str(runs_log_path), "--force-advance"],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace",
+                )
+                self.assertEqual(adv.returncode, 0)
+
+            forged_file = runs_dir / "Alpha-s1" / "评分.json"
+            forged_file.write_text('{"A_outcome": 30.0}', encoding="utf-8")
+            forged_pack = subprocess.run(
+                [sys.executable, str(ROOT / "src" / "scoring" / "judge_pack.py"), "--model", "Alpha-s1",
+                 "--runs-dir", str(runs_dir), "--blind-dir", str(blind_dir),
+                 "--blind-maps-dir", str(maps_dir), "--runs-log", str(runs_log_path)],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+            )
+            self.assertNotEqual(forged_pack.returncode, 0, "存在伪造评分文件时 judge_pack.py 必须拒绝打包")
+            forged_file.unlink()
+
+            # 正常打包 Alpha-s1、增量打包同模型第二局 Alpha-s2，以及另一模型 Beta-s1
+            p1 = subprocess.run(
+                [sys.executable, str(ROOT / "src" / "scoring" / "judge_pack.py"), "--model", "Alpha-s1",
+                 "--runs-dir", str(runs_dir), "--blind-dir", str(blind_dir),
+                 "--blind-maps-dir", str(maps_dir), "--runs-log", str(runs_log_path)],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+            )
+            self.assertEqual(p1.returncode, 0, p1.stdout + p1.stderr)
+
+            for mname, t0 in (("Alpha-s2", "2026-11-19T08:30:00+08:00"), ("Beta-s1", "2026-11-19T08:05:00+08:00")):
+                subprocess.run(
+                    [sys.executable, str(ROOT / "tools" / "start_run.py"), "--model", mname,
+                     "--t0", t0, "--runs-dir", str(runs_dir), "--runs-log", str(runs_log_path)],
+                    check=True, capture_output=True,
+                )
+                for _ in range(2):
+                    subprocess.run(
+                        [sys.executable, str(ROOT / "tools" / "next_round.py"), "--model", mname,
+                         "--runs-dir", str(runs_dir), "--runs-log", str(runs_log_path), "--force-advance"],
+                        check=True, capture_output=True,
+                    )
+
+            # 对同模型直接传 --model Alpha，应自动仅增量打包未打包的 Alpha-s2 而不与 Alpha-s1 冲突
+            p2 = subprocess.run(
+                [sys.executable, str(ROOT / "src" / "scoring" / "judge_pack.py"), "--model", "Alpha",
+                 "--runs-dir", str(runs_dir), "--blind-dir", str(blind_dir),
+                 "--blind-maps-dir", str(maps_dir), "--runs-log", str(runs_log_path)],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+            )
+            self.assertEqual(p2.returncode, 0, p2.stdout + p2.stderr)
+            p3 = subprocess.run(
+                [sys.executable, str(ROOT / "src" / "scoring" / "judge_pack.py"), "--model", "Beta-s1",
+                 "--runs-dir", str(runs_dir), "--blind-dir", str(blind_dir),
+                 "--blind-maps-dir", str(maps_dir), "--runs-log", str(runs_log_path)],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+            )
+            self.assertEqual(p3.returncode, 0, p3.stdout + p3.stderr)
+
+            # 为三局写入合法的已定稿客观分缓存（验证汇总时 100% 命中缓存免重跑 + 多局算术平均 + 盲评重评实时换榜）
+            scoring_sha = objective_cache.compute_scoring_sha256(ROOT)
+            preset_obj = {
+                "Alpha-s1": ("alpha", 20.0, 10.0, 20.0),  # 客观 50.0
+                "Alpha-s2": ("alpha", 24.0, 12.0, 22.0),  # 客观 58.0
+                "Beta-s1": ("beta", 22.0, 10.0, 20.0),    # 客观 52.0
+            }
+            for rname, (mid, a_v, b_v, c_v) in preset_obj.items():
+                rdir = runs_dir / rname
+                proto = json.loads((rdir / "protocol.json").read_text(encoding="utf-8"))
+                d_sha, d_det = objective_cache.compute_deliverable_sha256(rdir, proto)
+                sc = objective_cache.stamp_objective_scores(
+                    {
+                        "version": "xiaonuo-v2.0",
+                        "not_implemented": False,
+                        "service_healthy": True,
+                        "A_outcome": a_v,
+                        "A_detail": {"A1_round1_core": 6.0, "A2_round2_coupled": 8.0, "A3_round3_global": 4.0, "A4_migration_regression": a_v - 18.0},
+                        "B_efficiency": b_v,
+                        "B_detail": {"B1_runtime6": 4.0, "B2_time9": b_v - 4.0, "workload_sec": 25.0},
+                        "C_quality": c_v,
+                        "C_detail": {"C1_concurrency9": 8.0, "C2_idempotency8": 6.0, "C3_rollback8": c_v - 14.0},
+                        "C_levels": {"C1": 8.89, "C2": 7.5, "C3": 7.5},
+                        "total_objective_70": round(a_v + b_v + c_v, 2),
+                        "t0_source": "external",
+                        "endToEndSeconds": 600.0,
+                        "b2_reliable": True,
+                    },
+                    scoring_sha256=scoring_sha,
+                    deliverable_sha256=d_sha,
+                    deliverable_detail=d_det,
+                    official_finalized=True,
+                    scored_at="2029-01-01T00:00:00+08:00",
+                )
+                objective_cache.write_objective_cache_file(cache_dir / f"{rname}.json", run_name=rname, model_id=mid, scores=sc)
+                (rdir / "评分.json").write_text(json.dumps(sc), encoding="utf-8")
+
+            # 查找各 run 对应的 pack_dir 与 case_id
+            run_pack_case: dict[str, tuple[Path, str]] = {}
+            for mf in maps_dir.glob("*.blind-map.json"):
+                bm = json.loads(mf.read_text(encoding="utf-8"))
+                for cid, meta in bm["cases"].items():
+                    run_pack_case[meta["run"]] = (blind_dir / bm["pack_id"], cid)
+
+            # 初次盲评：Alpha-s1 D=22(总72)，Alpha-s2 D=26(总84) -> Alpha 两局算术平均 = 78.00；Beta-s1 D=27(总79.00) -> Beta 暂列第一
+            initial_d = {
+                "Alpha-s1": ("8.0", "7.0", "7.0"),
+                "Alpha-s2": ("9.5", "8.5", "8.0"),
+                "Beta-s1": ("9.5", "9.0", "8.5"),
+            }
+            for rname, (d1, d2, d3) in initial_d.items():
+                pdir, cid = run_pack_case[rname]
+                sub = subprocess.run(
+                    [sys.executable, str(ROOT / "src" / "scoring" / "judge_submit.py"),
+                     "--pack-dir", str(pdir), "--case-id", cid,
+                     "--judge-id", "judge-main", "--judge-model", "judge-v1",
+                     "--D1", d1, "--D2", d2, "--D3", d3,
+                     "--evidence", "[C1-C5 源码逐项核验完成，详见 service.py 与 schema.py]",
+                     "--note", "最强反证：高并发锁粒度可进一步细化",
+                     "--review-log", str(review_log_path)],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace",
+                )
+                self.assertEqual(sub.returncode, 0, sub.stdout + sub.stderr)
+
+            fin1 = subprocess.run(
+                [sys.executable, str(ROOT / "src" / "scoring" / "finalize.py"),
+                 "--runs-dir", str(runs_dir), "--blind-maps-dir", str(maps_dir),
+                 "--review-log", str(review_log_path), "--leaderboard-path", str(scores_md),
+                 "--verdicts-dir", str(verdicts_dir), "--objective-cache-dir", str(cache_dir),
+                 "--runs-log", str(runs_log_path)],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+            )
+            self.assertEqual(fin1.returncode, 0, fin1.stdout + fin1.stderr)
+
+            v_alpha1 = json.loads((verdicts_dir / "alpha.json").read_text(encoding="utf-8"))
+            v_beta1 = json.loads((verdicts_dir / "beta.json").read_text(encoding="utf-8"))
+            self.assertEqual(v_alpha1["summary"]["runs_scored"], 2)
+            self.assertEqual(v_alpha1["summary"]["objective_cache_hits"], 2)
+            self.assertAlmostEqual(v_alpha1["mean"]["total"], 78.00)
+            self.assertAlmostEqual(v_beta1["mean"]["total"], 79.00)
+            md1 = scores_md.read_text(encoding="utf-8")
+            self.assertIn("| 1 | beta | **79.00**", md1)
+            self.assertIn("| 2 | alpha | **78.00**", md1)
+            self.assertIn("| Alpha-s1 |", md1)
+            self.assertIn("| Alpha-s2 |", md1)
+            self.assertIn("**算术平均（2局）**", md1)
+
+            # 评委对 Alpha-s1 执行 --update 重评（D 从 22 调高至 26 -> Alpha-s1 总76，两局均值升至 80.00 反超 Beta 79.00）
+            pdir_a1, cid_a1 = run_pack_case["Alpha-s1"]
+            rejudge = subprocess.run(
+                [sys.executable, str(ROOT / "src" / "scoring" / "judge_submit.py"),
+                 "--pack-dir", str(pdir_a1), "--case-id", cid_a1,
+                 "--judge-id", "judge-main", "--judge-model", "judge-v1",
+                 "--D1", "9.5", "--D2", "8.5", "--D3", "8.0",
+                 "--evidence", "[重评复核] C1-C5 全部严丝合缝，调增 D1/D2/D3",
+                 "--note", "最强反证：子集和回溯剪枝可继续优化",
+                 "--review-log", str(review_log_path), "--update"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+            )
+            self.assertEqual(rejudge.returncode, 0, rejudge.stdout + rejudge.stderr)
+
+            # 再次执行单模型汇总出榜：无需重跑客观探针，立即读取最新盲评并重排总榜！
+            fin2 = subprocess.run(
+                [sys.executable, str(ROOT / "src" / "scoring" / "finalize.py"),
+                 "--model", "alpha",
+                 "--runs-dir", str(runs_dir), "--blind-maps-dir", str(maps_dir),
+                 "--review-log", str(review_log_path), "--leaderboard-path", str(scores_md),
+                 "--verdicts-dir", str(verdicts_dir), "--objective-cache-dir", str(cache_dir),
+                 "--runs-log", str(runs_log_path)],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+            )
+            self.assertEqual(fin2.returncode, 0, fin2.stdout + fin2.stderr)
+
+            v_alpha2 = json.loads((verdicts_dir / "alpha.json").read_text(encoding="utf-8"))
+            self.assertEqual(v_alpha2["summary"]["objective_cache_hits"], 2)
+            self.assertEqual(v_alpha2["runs"][0]["objective_scored_at"], "2029-01-01T00:00:00+08:00")
+            self.assertAlmostEqual(v_alpha2["mean"]["total"], 80.00)
+            md2 = scores_md.read_text(encoding="utf-8")
+            self.assertIn("| 1 | alpha | **80.00**", md2)
+            self.assertIn("| 2 | beta | **79.00**", md2)
+            self.assertEqual(md2.count("### 最终成绩 · alpha"), 1, "单模型重汇总不得重复追加段落")
 
 
 if __name__ == "__main__":

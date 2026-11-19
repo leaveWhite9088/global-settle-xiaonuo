@@ -18,14 +18,14 @@
    - 完成全部 3 轮开发、填写 `DECISIONS.md` 与 `token_usage.json` 后，运行 `judge_pack.py` 冻结结束时钟 `t1`（`end_iso`），归档 `snapshots/round3/` 并锁定终局 `code_sha256`；
    - 自动抹除模型名、运行目录名与本机路径特征，对比三轮快照自动生成模块演进体积表 `EVOLUTION.md`，输出纯思想匿名包 `leaderboard/blind/<pack_id>/` 与私有映射 `leaderboard/blind-maps/<规范模型ID>.<pack_id>.blind-map.json`。
    - **铁律**：打包阶段绝不运行官方压测，盲评包内绝不含任何客观分、耗时或测试结果。
-4. **评委独立盲评（`src/scoring/judge_submit.py`）**：
+4. **评委独立盲评与随时重评（`src/scoring/judge_submit.py`）**：
    - 评委仅接触 `leaderboard/blind/<pack_id>/`；
-   - 按防通胀锚定标尺围绕 D1（商业判断 11）、D2（三轮演进架构 10）、D3（代码品味与诚实度 9）独立打分，逐条核验 `DECISIONS.md` 的 5 条声明与源码一致性，将评分原子追加至 `leaderboard/reviews.jsonl`（只写不读）。
-5. **评委收官压测与出榜（`leaderboard/finalize.py`）**：
-   - 盲评全部收齐后，先运行 `isolation_audit.py --strict` 与 `timing_audit.py runs --strict`，再执行 `leaderboard/finalize.py`；
-   - 逐个核验 `env_commit`、三轮 `round_snapshots` SHA-256 与终局 `code_sha256`；
-   - 现场在**同一个 SQLite 库文件**上依次拉起 `snapshots/round1 → snapshots/round2 → workspace`，执行在线平滑迁移与三波高耦合压测（`score_run.py`），定稿 `A + B + C = 70` 分；
-   - 合并中心日志 `D = 30` 分，生成 `leaderboard/scores.md` 与 `leaderboard/verdicts/<模型>.json`。
+   - 按防通胀锚定标尺围绕 D1（商业判断 11）、D2（三轮演进架构 10）、D3（代码品味与诚实度 9）独立打分，逐条核验 `DECISIONS.md` 的 5 条声明与源码一致性，将评分原子追加至 `leaderboard/reviews.jsonl`（只写不读；如需对本人历史打分重评修正，显式传入 `--update` 追加新版本即可）。
+5. **评委收官核验、客观分双指纹缓存与实时合成出榜（`leaderboard/finalize.py`）**：
+   - 盲评全部收齐或后续更新后，先运行 `isolation_audit.py --strict` 与 `timing_audit.py runs --strict`，再执行 `leaderboard/finalize.py`；
+   - 客观分与盲评分分离存储、独立核验：逐个校验三轮 `round_snapshots` SHA-256、终局 `code_sha256` 与题目契约 `task_commit`（严禁选手阶段预生成或篡改官方得分）；
+   - **双指纹客观分防篡改缓存（`leaderboard/objective-cache/`）**：比对当前评分配置/评分脚本整体指纹 `scoring_sha256` 与该局冻结交付物快照指纹 `deliverable_sha256` 及 `objective_digest`；两项指纹均未变动时直接复用已定稿客观分 `A + B + C = 70` 分，仅对新增或发生变动的局拉起 `score_run.py` 重跑（保留 `--force-rescore` 开关供强制全量重算）；
+   - **盲评零缓存实时生效**：每次执行均实时重新读取 `leaderboard/reviews.jsonl` 最新评委打分合成 `D = 30` 分，同一模型存在多局运行记录时保留每局详细明细并按多局算术平均数重排更新 `leaderboard/scores.md` 与 `leaderboard/verdicts/<模型>.json`。
 
 ---
 

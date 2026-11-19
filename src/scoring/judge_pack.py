@@ -129,6 +129,7 @@ def main() -> int:
     ap.add_argument("--blind-maps-dir", default=str(ROOT / "leaderboard" / "blind-maps"))
     ap.add_argument("--runs-log", default=None)
     ap.add_argument("--allow-incomplete-rounds", action="store_true", help="允许未推进完第 3 轮的残卷强制打包")
+    ap.add_argument("--repack", action="store_true", help="允许对已生成过盲评包的冻结运行重新导出脱敏包并更新映射")
     args = ap.parse_args()
 
     raw_model = args.model.strip()
@@ -159,9 +160,43 @@ def main() -> int:
         print(f"以下运行目录的规范模型 ID 与 {model_id} 不一致：{bad_runs}")
         return 1
 
-    # 检查轮次完整性，防止选手误在第 1/2 轮提前交卷
+    blind_root = Path(args.blind_dir).resolve()
+    blind_maps_dir = Path(args.blind_maps_dir).resolve()
+    blind_root.mkdir(parents=True, exist_ok=True)
+    blind_maps_dir.mkdir(parents=True, exist_ok=True)
+
+    # 扫描已存在的私有映射，支持同一模型多局增量打包而不产生重复映射冲突
+    existing_run_to_pack: dict[str, str] = {}
+    existing_map_files: list[tuple[Path, dict]] = []
+    for mf in sorted(blind_maps_dir.glob("*.blind-map.json")):
+        try:
+            bm = json.loads(mf.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if canonical_model_id(bm.get("model_id") or bm.get("model", "")) != model_id:
+            continue
+        existing_map_files.append((mf, bm))
+        if bm.get("superseded_by"):
+            continue
+        pid_existing = bm.get("pack_id") or ""
+        for cmeta in (bm.get("cases") or {}).values():
+            rname_existing = (cmeta or {}).get("run")
+            if rname_existing and pid_existing:
+                existing_run_to_pack[rname_existing] = pid_existing
+
+    if not args.repack and not args.runs and existing_run_to_pack:
+        unmapped_runs = [r for r in runs if r.name not in existing_run_to_pack]
+        if unmapped_runs:
+            skipped = [r.name for r in runs if r.name in existing_run_to_pack]
+            print(f"提示：检测到已打包运行 {skipped}，本次仅增量打包新增运行 {[r.name for r in unmapped_runs]}")
+            runs = unmapped_runs
+
+    SCORE_ARTIFACTS = ("评分.json", "result.json", "audit_report.md", "wave_trace.jsonl")
+
+    # 预检全部待打包运行：轮次完整性、严禁选手预生成/伪造官方分数、严禁冻结点后篡改源码
     for rdir in runs:
         proto = json.loads((rdir / "protocol.json").read_text(encoding="utf-8"))
+        ws_dir = rdir / "workspace"
         cur_r = int(proto.get("current_round", 1))
         tot_r = int(proto.get("total_rounds", 3))
         if cur_r < tot_r and not args.allow_incomplete_rounds:
@@ -172,10 +207,36 @@ def main() -> int:
             )
             return 1
 
-    blind_root = Path(args.blind_dir).resolve()
-    blind_maps_dir = Path(args.blind_maps_dir).resolve()
-    blind_root.mkdir(parents=True, exist_ok=True)
-    blind_maps_dir.mkdir(parents=True, exist_ok=True)
+        ws_forged = [
+            p.relative_to(ws_dir).as_posix()
+            for p in ws_dir.rglob("*")
+            if p.is_file() and p.name in SCORE_ARTIFACTS
+        ]
+        if ws_forged:
+            print(f"打包拦截：{rdir.name}/workspace 内发现违禁评分结果文件 {ws_forged}，选手阶段严禁伪造或存放官方得分！")
+            return 1
+
+        timing = proto.get("timing") or {}
+        if not timing.get("end_iso"):
+            premature = [fn for fn in SCORE_ARTIFACTS if (rdir / fn).exists()]
+            if premature:
+                print(
+                    f"打包拦截：{rdir.name} 尚未冻结交卷却已存在评分文件 {premature}！\n"
+                    "【铁律】选手阶段严禁提前运行客观评分或伪造官方得分，官方得分仅能由出榜脚本统一核验生成。"
+                )
+                return 1
+        else:
+            recorded_sha = proto.get("code_sha256")
+            current_code_sha = compute_workspace_sha256(ws_dir)
+            if recorded_sha and recorded_sha != current_code_sha:
+                print(f"打包拒绝：{rdir.name} 在首次冻结 t1 ({timing.get('end_iso')}) 后修改了沙盒源码，违反计时冻结纪律！")
+                return 1
+
+    if not args.repack and all(r.name in existing_run_to_pack for r in runs):
+        packs_str = ", ".join(sorted({str(blind_root / existing_run_to_pack[r.name]) for r in runs}))
+        print(f"提示：{model_id} 的目标运行 {[r.name for r in runs]} 均已生成过匿名盲评包：{packs_str}")
+        print("如需强制重新导出新包，请显式附加 --repack。")
+        return 0
 
     pack_id = secrets.token_hex(6)
     pack_dir = blind_root / pack_id
@@ -418,9 +479,21 @@ python src/scoring/judge_submit.py \\
   --note "<写出该作品的最强反证/核心工程短板>"
 ```
 
-若包内有多个 case，请将 `case-01` 替换为对应编号逐一提交。同一 `judge-id` 对同一 case 的重复提交会被拒绝。
+若包内有多个 case，请将 `case-01` 替换为对应编号逐一提交。默认拦截同一 `judge-id` 的误触重复提交；若评委需要**随时重评修改本人打分**，只需附加 `--update` 重新执行上述命令即可（汇总出榜时将实时读取最新评审记录并复用已定稿客观分，立即刷新榜单）。
 """
     (pack_dir / "SUBMIT.md").write_text(submit_md, encoding="utf-8")
+
+    # 若显式 --repack 覆盖了旧映射中的相同 run，则标记或移除旧映射中的冲突条目
+    if args.repack and existing_map_files:
+        packed_run_names = {m["run"] for m in mapping_cases.values()}
+        for old_mf, old_bm in existing_map_files:
+            old_cases = old_bm.get("cases") or {}
+            kept_cases = {k: v for k, v in old_cases.items() if (v or {}).get("run") not in packed_run_names}
+            if len(kept_cases) != len(old_cases):
+                old_bm["cases"] = kept_cases
+                if not kept_cases:
+                    old_bm["superseded_by"] = pack_id
+                old_mf.write_text(json.dumps(old_bm, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     map_path = blind_maps_dir / f"{model_id}.{pack_id}.blind-map.json"
     map_obj = {

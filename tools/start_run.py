@@ -31,6 +31,7 @@ ROOT = HERE.parent
 sys.path.insert(0, str(ROOT / "src" / "scoring"))
 
 from model_identity import canonical_model_id, sanitize_run_name  # noqa: E402
+from objective_cache import compute_task_commit  # noqa: E402
 import review_log  # noqa: E402
 
 PROTECTED_FILES = (
@@ -45,6 +46,7 @@ PROTECTED_FILES = (
     "src/scoring/metrics.py",
     "src/scoring/workload.py",
     "src/scoring/score_run.py",
+    "src/scoring/objective_cache.py",
     "src/scoring/judge_pack.py",
     "src/scoring/judge_submit.py",
     "src/scoring/finalize.py",
@@ -156,6 +158,7 @@ def main() -> int:
     cfg = json.loads((ROOT / "configs" / "benchmark.json").read_text(encoding="utf-8"))
     total_rounds = int((cfg.get("rounds") or {}).get("total_rounds", 3))
     env_commit = compute_env_commit(ROOT)
+    task_commit = compute_task_commit(ROOT)
     template_sha = compute_workspace_sha256(workspace_dir)
 
     protocol = {
@@ -168,6 +171,7 @@ def main() -> int:
         "current_round": 1,
         "total_rounds": total_rounds,
         "env_commit": env_commit,
+        "task_commit": task_commit,
         "template_sha256": template_sha,
         "code_sha256": None,
         "round_snapshots": {},

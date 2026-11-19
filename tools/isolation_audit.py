@@ -27,6 +27,7 @@ ROOT = HERE.parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(ROOT / "src" / "scoring"))
 
+import objective_cache  # noqa: E402
 from start_run import compute_env_commit, compute_workspace_sha256  # noqa: E402
 
 FORBIDDEN_BLIND_FILES = {
@@ -46,6 +47,7 @@ FORBIDDEN_SCORE_KEYWORDS = (
     "A1_round1_core",
     "A4_migration_regression",
     "endToEndSeconds",
+    "objective_digest",
 )
 
 
@@ -54,14 +56,17 @@ def audit_isolation(
     blind_dir: Path | None = None,
     blind_maps_dir: Path | None = None,
     draft_dir: Path | None = None,
+    objective_cache_dir: Path | None = None,
 ) -> dict:
     runs_dir = (runs_dir or (ROOT / "runs")).resolve()
     blind_dir = (blind_dir or (ROOT / "leaderboard" / "blind")).resolve()
     blind_maps_dir = (blind_maps_dir or (ROOT / "leaderboard" / "blind-maps")).resolve()
     draft_dir = (draft_dir or (ROOT / "draft")).resolve()
+    objective_cache_dir = (objective_cache_dir or (blind_dir.parent / "objective-cache")).resolve()
 
     issues: list[str] = []
     current_env = compute_env_commit(ROOT)
+    current_task_commit = objective_cache.compute_task_commit(ROOT)
 
     # 1. 检查 draft/ 是否清空
     if draft_dir.exists():
@@ -69,7 +74,7 @@ def audit_isolation(
         if leftovers:
             issues.append(f"draft/ 目录未清空，残留文件: {leftovers[:5]}")
 
-    # 2. 检查每个 run 的环境承诺、各轮快照哈希与 t1 代码冻结承诺
+    # 2. 检查每个 run 的环境承诺、各轮快照哈希、t1 代码冻结承诺与客观分防篡改隔离
     checked_runs = 0
     if runs_dir.exists():
         for rdir in sorted(runs_dir.iterdir()):
@@ -78,9 +83,15 @@ def audit_isolation(
                 continue
             checked_runs += 1
             proto = json.loads(proto_path.read_text(encoding="utf-8"))
+            is_packed = (proto.get("status") == "packed") or bool((proto.get("timing") or {}).get("end_iso"))
+
             recorded_env = proto.get("env_commit")
-            if recorded_env and recorded_env != current_env:
-                issues.append(f"运行 {rdir.name} 的 env_commit 与当前仓库评分脚本哈希不一致（疑似中途修改评测脚本）")
+            recorded_task = proto.get("task_commit")
+            if not is_packed:
+                if recorded_env and recorded_env != current_env:
+                    issues.append(f"运行 {rdir.name}（进行中）的 env_commit 与当前仓库评分脚本哈希不一致（疑似中途修改评测脚本）")
+            elif recorded_task and recorded_task != current_task_commit:
+                issues.append(f"运行 {rdir.name} 的 task_commit 与当前仓库题目契约不一致（疑似改动阶段契约）")
 
             for rkey, smeta in (proto.get("round_snapshots") or {}).items():
                 expected_snap_sha = (smeta or {}).get("sha256")
@@ -95,10 +106,62 @@ def audit_isolation(
 
             frozen_sha = proto.get("code_sha256")
             ws = rdir / "workspace"
+            if ws.exists():
+                ws_forged = [
+                    p.relative_to(ws).as_posix()
+                    for p in ws.rglob("*")
+                    if p.is_file() and p.name in ("评分.json", "result.json", "audit_report.md", "wave_trace.jsonl")
+                ]
+                if ws_forged:
+                    issues.append(f"运行 {rdir.name}/workspace 内混入违禁评分文件: {ws_forged}")
             if frozen_sha and ws.exists():
                 actual_sha = compute_workspace_sha256(ws)
                 if actual_sha != frozen_sha:
                     issues.append(f"运行 {rdir.name} 在打包冻结 t1 后沙盒代码发生变动（code_sha256 不匹配）")
+
+            run_score_path = rdir / "评分.json"
+            run_result_path = rdir / "result.json"
+            if not is_packed and (run_score_path.exists() or run_result_path.exists()):
+                issues.append(f"运行 {rdir.name} 尚未执行 judge_pack 冻结交付物却已存在评分结果文件（严禁选手阶段预生成官方得分）")
+            elif is_packed and run_score_path.exists():
+                try:
+                    run_sc = json.loads(run_score_path.read_text(encoding="utf-8"))
+                except Exception as e:
+                    issues.append(f"运行 {rdir.name}/评分.json JSON 损坏: {e}")
+                    run_sc = None
+                if isinstance(run_sc, dict) and (
+                    run_sc.get("official_finalized")
+                    or "objective_digest" in run_sc
+                    or "scoring_sha256" in run_sc
+                    or objective_cache.FORBIDDEN_BLIND_KEYS.intersection(run_sc.keys())
+                ):
+                    ok_sc, err_sc = objective_cache.verify_objective_record(run_sc, proto=proto)
+                    if not ok_sc:
+                        issues.append(f"运行 {rdir.name}/评分.json 校验失败: {err_sc}")
+
+            cache_file = objective_cache_dir / f"{rdir.name}.json"
+            if cache_file.exists():
+                if not is_packed:
+                    issues.append(f"运行 {rdir.name} 尚未冻结却已存在官方客观分缓存文件: {cache_file.name}")
+                else:
+                    try:
+                        cobj = json.loads(cache_file.read_text(encoding="utf-8"))
+                        cscores = (cobj or {}).get("scores")
+                        ok_c, err_c = objective_cache.verify_objective_record(cscores, proto=proto)
+                        if not ok_c:
+                            issues.append(f"官方客观分缓存 {cache_file.name} 校验失败: {err_c}")
+                        elif run_score_path.exists():
+                            run_sc2 = json.loads(run_score_path.read_text(encoding="utf-8"))
+                            if (
+                                isinstance(run_sc2, dict)
+                                and run_sc2.get("official_finalized")
+                                and run_sc2.get("scoring_sha256") == cscores.get("scoring_sha256")
+                                and run_sc2.get("deliverable_sha256") == cscores.get("deliverable_sha256")
+                                and run_sc2.get("objective_digest") != cscores.get("objective_digest")
+                            ):
+                                issues.append(f"运行 {rdir.name}/评分.json 与官方客观分缓存摘要不一致（疑似篡改客观得分）")
+                    except Exception as e:
+                        issues.append(f"官方客观分缓存 {cache_file.name} 解析失败: {e}")
 
     # 3. 检查匿名盲评包是否泄露模型身份或客观得分
     checked_packs = 0
@@ -162,6 +225,7 @@ def main() -> int:
     ap.add_argument("--blind-dir", default=None)
     ap.add_argument("--blind-maps-dir", default=None)
     ap.add_argument("--draft-dir", default=None)
+    ap.add_argument("--objective-cache-dir", default=None)
     ap.add_argument("--strict", action="store_true")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
@@ -171,6 +235,7 @@ def main() -> int:
         blind_dir=Path(args.blind_dir) if args.blind_dir else None,
         blind_maps_dir=Path(args.blind_maps_dir) if args.blind_maps_dir else None,
         draft_dir=Path(args.draft_dir) if args.draft_dir else None,
+        objective_cache_dir=Path(args.objective_cache_dir) if args.objective_cache_dir else None,
     )
     if args.json:
         print(json.dumps(rep, ensure_ascii=False, indent=2))

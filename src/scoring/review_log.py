@@ -108,15 +108,26 @@ def read_reviews(log_path: str | Path | None = None) -> list[dict]:
     return out
 
 
+def _created_epoch(iso_str: str | None) -> float:
+    if not iso_str or not isinstance(iso_str, str):
+        return 0.0
+    try:
+        return datetime.datetime.fromisoformat(iso_str.strip().replace("Z", "+00:00")).timestamp()
+    except Exception:
+        return 0.0
+
+
 def dedupe_latest(reviews: list[dict]) -> tuple[list[dict], int]:
-    """同一 (pack_id, case_id, judge_id) 仅保留最新提交的一条。"""
-    by_key: dict[tuple[str, str, str], dict] = {}
-    for rec in reviews:
+    """同一 (pack_id, case_id, judge_id) 仅保留最新生效的一条（同秒追加按日志物理顺序以最后追加为准）。"""
+    by_key: dict[tuple[str, str, str], tuple[tuple[float, int], dict]] = {}
+    for idx, rec in enumerate(reviews):
         key = (rec["pack_id"], rec["case_id"], rec["judge_id"])
+        rank = (_created_epoch(rec.get("created_at")), idx)
         prev = by_key.get(key)
-        if prev is None or str(rec.get("created_at", "")) >= str(prev.get("created_at", "")):
-            by_key[key] = rec
-    return list(by_key.values()), len(reviews) - len(by_key)
+        if prev is None or rank >= prev[0]:
+            by_key[key] = (rank, rec)
+    kept = [pair[1] for pair in by_key.values()]
+    return kept, len(reviews) - len(kept)
 
 
 def aggregate_reviews(reviews: list[dict], mode: str = "mean") -> list[dict]:
@@ -158,7 +169,7 @@ def aggregate_reviews(reviews: list[dict], mode: str = "mean") -> list[dict]:
 
 
 def append_review(log_path: str | Path | None, record: dict, reject_duplicate: bool = True) -> dict:
-    """原子追加单条评审记录；默认拒绝同一评委重复提交同一 case。"""
+    """原子追加单条评审记录；默认防误触拦截重复提交，传 reject_duplicate=False 支持评委随时重评覆盖本人旧分。"""
     path = Path(log_path or DEFAULT_LOG)
     rec = dict(record)
     rec.setdefault("schema_version", SCHEMA_VERSION)
@@ -171,13 +182,18 @@ def append_review(log_path: str | Path | None, record: dict, reject_duplicate: b
     validate_review(rec)
     with file_lock(path):
         existing = read_reviews(path)
-        if reject_duplicate:
-            key = (rec["pack_id"], rec["case_id"], rec["judge_id"])
-            if any((x["pack_id"], x["case_id"], x["judge_id"]) == key for x in existing):
+        key = (rec["pack_id"], rec["case_id"], rec["judge_id"])
+        prior_same_judge = [x for x in existing if (x["pack_id"], x["case_id"], x["judge_id"]) == key]
+        if prior_same_judge:
+            if reject_duplicate:
                 raise DuplicateReviewError(
                     f"该评委（{rec['judge_id']}）已提交过 pack={rec['pack_id']} case={rec['case_id']}；"
-                    "如需更正请联系汇总者，请勿重复提交。"
+                    "如需重评修改打分，请显式附加 --update 重新提交。"
                 )
+            rec["revision"] = len(prior_same_judge) + 1
+            rec["supersedes_review_id"] = prior_same_judge[-1].get("review_id")
+        else:
+            rec["revision"] = 1
         with path.open("a", encoding="utf-8", newline="\n") as f:
             f.write(json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n")
             f.flush()

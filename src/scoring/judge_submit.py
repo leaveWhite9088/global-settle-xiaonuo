@@ -31,6 +31,14 @@ def main() -> int:
     ap.add_argument("--note", required=True, help="必填：最强反证 / 最大工程短板说明")
     ap.add_argument("--claims-checked", default="", help="可选补充：5 条声明核对摘要")
     ap.add_argument("--review-log", default=str(review_log.DEFAULT_LOG))
+    ap.add_argument(
+        "--update",
+        "--supersede",
+        "--rejudge",
+        dest="update",
+        action="store_true",
+        help="重评更正模式：追加最新盲评打分以覆盖同一评委对该 case 的历史打分（汇总出榜时实时生效）",
+    )
     args = ap.parse_args()
 
     pack_dir = Path(args.pack_dir).resolve()
@@ -70,7 +78,7 @@ def main() -> int:
         "claims_checked": args.claims_checked.strip(),
     }
     try:
-        saved = review_log.append_review(args.review_log, rec, reject_duplicate=True)
+        saved = review_log.append_review(args.review_log, rec, reject_duplicate=not args.update)
     except review_log.DuplicateReviewError as e:
         print("提交被拒绝：" + str(e))
         return 2
@@ -78,8 +86,15 @@ def main() -> int:
         print("提交失败：" + str(e))
         return 1
 
-    print("盲评评分提交成功！")
-    print(f"  review_id={saved['review_id']}  pack_id={saved['pack_id']}  case_id={saved['case_id']}")
+    if saved.get("supersedes_review_id"):
+        print("盲评重评更新提交成功！（汇总出榜时将实时采信最新记录，无需重跑客观压测）")
+        print(
+            f"  review_id={saved['review_id']}  revision={saved.get('revision')}  "
+            f"supersedes={saved['supersedes_review_id']}  pack_id={saved['pack_id']}  case_id={saved['case_id']}"
+        )
+    else:
+        print("盲评评分提交成功！")
+        print(f"  review_id={saved['review_id']}  pack_id={saved['pack_id']}  case_id={saved['case_id']}")
     print("  （安全确认：本次提交仅执行追加写入，未读取或回显任何其他评委分数。）")
     return 0
 

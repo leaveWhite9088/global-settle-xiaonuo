@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""一键汇总出榜快捷入口：自动发现 leaderboard/blind-maps/ 下所有模型，现场执行三波压测定稿并合成总榜。
+"""一键汇总出榜快捷入口：核验/复用防篡改客观分缓存，实时读取最新盲评日志并按多局算术平均合成总榜。
 
 用法：
-    python leaderboard/finalize.py                 # 全部已打包且已盲评模型一次性压测出榜
-    python leaderboard/finalize.py --dry-run       # 仅压测打印成绩，不改写榜单文件
-    python leaderboard/finalize.py --model Demo    # 仅针对指定模型压测出榜
+    python leaderboard/finalize.py                   # 复用未变动局的已定稿客观分，实时读取最新盲评刷新榜单
+    python leaderboard/finalize.py --force-rescore   # 忽略客观分缓存，强制全量重新跑三轮迁移压测
+    python leaderboard/finalize.py --dry-run         # 仅打印合成成绩，不改写榜单与缓存文件
+    python leaderboard/finalize.py --model Demo      # 仅针对指定模型汇总并刷新总榜
 """
 from __future__ import annotations
 

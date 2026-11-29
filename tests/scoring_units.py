@@ -186,7 +186,38 @@ class TestModelIdentityAndReviewLog(unittest.TestCase):
             self.assertAlmostEqual(agg[0]["D3"], 7.5)
             self.assertAlmostEqual(agg[0]["D"], 24.5)
 
-            # 同评委通过 reject_duplicate=False（对应 judge_submit.py --update）随时重评覆盖本人旧分（同秒亦保证新记录生效）
+            # 显式开启覆盖但未提供非空更正原因，必须拒绝
+            with self.assertRaises(review_log.ReviewLogError):
+                review_log.append_review(
+                    log_file,
+                    {
+                        "judge_id": "judge-1",
+                        "judge_model": "opus",
+                        "pack_id": "aabbccddeeff",
+                        "case_id": "case-01",
+                        "D1": 10.0,
+                        "D2": 9.0,
+                        "D3": 8.0,
+                    },
+                    allow_overwrite=True,
+                )
+            with self.assertRaises(review_log.ReviewLogError):
+                review_log.append_review(
+                    log_file,
+                    {
+                        "judge_id": "judge-1",
+                        "judge_model": "opus",
+                        "pack_id": "aabbccddeeff",
+                        "case_id": "case-01",
+                        "D1": 10.0,
+                        "D2": 9.0,
+                        "D3": 8.0,
+                    },
+                    allow_overwrite=True,
+                    overwrite_reason="   ",
+                )
+
+            # 同评委仅在显式 allow_overwrite=True 且填写非空更正原因时才放行追加更正记录（历史行不变，同秒亦保证新记录生效）
             rec1_updated = review_log.append_review(
                 log_file,
                 {
@@ -201,17 +232,166 @@ class TestModelIdentityAndReviewLog(unittest.TestCase):
                     "evidence": "[重评修正] 复核源码后调增 D1/D2",
                     "note": "修正初评误判",
                 },
-                reject_duplicate=False,
+                allow_overwrite=True,
+                overwrite_reason="硬事实漏判：复核源码确认支持在线迁表",
             )
             self.assertEqual(rec1_updated["revision"], 2)
             self.assertEqual(rec1_updated["supersedes_review_id"], rec1["review_id"])
+            self.assertEqual(rec1_updated["overwrite_reason"], "硬事实漏判：复核源码确认支持在线迁表")
             rows2 = review_log.read_reviews(log_file)
+            self.assertEqual(len(rows2), 3)
+            self.assertEqual(rows2[0]["review_id"], rec1["review_id"])
             used2, dup2 = review_log.dedupe_latest(rows2)
             self.assertEqual(dup2, 1)
             agg2 = review_log.aggregate_reviews(used2, mode="mean")
             # judge-1(28.0) + judge-2(23.0) -> 均值 25.5
             self.assertEqual(agg2[0]["judge_count"], 2)
             self.assertAlmostEqual(agg2[0]["D"], 25.5)
+
+    def test_judge_submit_guard_amendment_and_zero_leak_check_missing(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            pack_dir = base / "blind" / "deadbeef1234"
+            pack_dir.mkdir(parents=True)
+            manifest = {
+                "schema_version": 2,
+                "pack_id": "deadbeef1234",
+                "blind": True,
+                "rubric": "RUBRIC.md",
+                "cases": [
+                    {"case_id": "case-01"},
+                    {"case_id": "case-02"},
+                    {"case_id": "case-03"},
+                ],
+            }
+            (pack_dir / "pack.json").write_text(json.dumps(manifest), encoding="utf-8")
+            log_file = base / "reviews.jsonl"
+            submit_script = str(ROOT / "src" / "scoring" / "judge_submit.py")
+
+            # 0) 另一位评委 judge-other 先提交全部三个案例（带有敏感分数与评语，用于验证查缺零泄露）
+            for cid in ("case-01", "case-02", "case-03"):
+                r_other = subprocess.run(
+                    [sys.executable, submit_script,
+                     "--pack-dir", str(pack_dir), "--case-id", cid,
+                     "--judge-id", "judge-other-secret", "--judge-model", "secret-judge-model-99",
+                     "--D1", "10.25", "--D2", "9.25", "--D3", "8.25",
+                     "--evidence", "[SECRET_EVIDENCE_TOKEN] 源码核验通过",
+                     "--note", "[SECRET_NOTE_TOKEN] 极端边界短板",
+                     "--review-log", str(log_file)],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace",
+                )
+                self.assertEqual(r_other.returncode, 0, r_other.stdout + r_other.stderr)
+
+            # 1) judge-alpha 提交 case-01 成功
+            r_first = subprocess.run(
+                [sys.executable, submit_script,
+                 "--pack-dir", str(pack_dir), "--case-id", "case-01",
+                 "--judge-id", "judge-alpha", "--judge-model", "alpha-model",
+                 "--D1", "7.5", "--D2", "7.0", "--D3", "6.5",
+                 "--evidence", "[ALPHA_EVIDENCE_UNIQUE] C1-C5 源码核验",
+                 "--note", "[ALPHA_NOTE_UNIQUE] 模块耦合略高",
+                 "--review-log", str(log_file)],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+            )
+            self.assertEqual(r_first.returncode, 0, r_first.stdout + r_first.stderr)
+
+            # 2) 默认重复提交 case-01 必须被拒绝（退出码 2）
+            r_dup = subprocess.run(
+                [sys.executable, submit_script,
+                 "--pack-dir", str(pack_dir), "--case-id", "case-01",
+                 "--judge-id", "judge-alpha", "--judge-model", "alpha-model",
+                 "--D1", "8.0", "--D2", "7.5", "--D3", "7.0",
+                 "--evidence", "[重复提交测试] 不应放行",
+                 "--note", "重复提交应拦截",
+                 "--review-log", str(log_file)],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+            )
+            self.assertEqual(r_dup.returncode, 2, r_dup.stdout + r_dup.stderr)
+            self.assertIn("重复", r_dup.stdout + r_dup.stderr)
+
+            # 3) 开启 --allow-overwrite 但缺少 --reason 或仅空白 --reason 必须拒绝
+            for extra_args in (["--allow-overwrite"], ["--allow-overwrite", "--reason", "   "]):
+                r_no_reason = subprocess.run(
+                    [sys.executable, submit_script,
+                     "--pack-dir", str(pack_dir), "--case-id", "case-01",
+                     "--judge-id", "judge-alpha", "--judge-model", "alpha-model",
+                     "--D1", "8.5", "--D2", "7.5", "--D3", "7.0",
+                     "--evidence", "[缺原因纠错测试] 必须被拒绝",
+                     "--note", "缺原因应拒绝",
+                     "--review-log", str(log_file), *extra_args],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace",
+                )
+                self.assertNotEqual(r_no_reason.returncode, 0, "开启覆盖但缺原因必须拒绝")
+                self.assertIn("--reason", r_no_reason.stdout + r_no_reason.stderr)
+
+            # 4) 带非空 --reason 的显式纠错成功追加，保留历史行、审计字段并实时生效
+            lines_before = [l for l in log_file.read_text(encoding="utf-8").splitlines() if l.strip()]
+            first_alpha_rec = [json.loads(l) for l in lines_before if json.loads(l)["judge_id"] == "judge-alpha"][0]
+
+            r_amend = subprocess.run(
+                [sys.executable, submit_script,
+                 "--pack-dir", str(pack_dir), "--case-id", "case-01",
+                 "--judge-id", "judge-alpha", "--judge-model", "alpha-model",
+                 "--D1", "9.0", "--D2", "8.0", "--D3", "7.5",
+                 "--evidence", "[人工纠错复核] C1-C5 复核后确认无误",
+                 "--note", "纠错后保留并发锁粒度建议",
+                 "--review-log", str(log_file),
+                 "--allow-overwrite", "--reason", "硬事实漏判：初评漏看了 migrations.py 增量迁表"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+            )
+            self.assertEqual(r_amend.returncode, 0, r_amend.stdout + r_amend.stderr)
+            lines_after = [l for l in log_file.read_text(encoding="utf-8").splitlines() if l.strip()]
+            self.assertEqual(len(lines_after), len(lines_before) + 1, "只追加不修改历史行")
+            self.assertEqual(lines_after[:len(lines_before)], lines_before, "历史行内容不得被改写")
+            amended_rec = json.loads(lines_after[-1])
+            self.assertEqual(amended_rec["revision"], 2)
+            self.assertEqual(amended_rec["supersedes_review_id"], first_alpha_rec["review_id"])
+            self.assertEqual(amended_rec["overwrite_reason"], "硬事实漏判：初评漏看了 migrations.py 增量迁表")
+
+            used, dup_cnt = review_log.dedupe_latest(review_log.read_reviews(log_file))
+            self.assertEqual(dup_cnt, 1)
+            alpha_latest = [x for x in used if x["judge_id"] == "judge-alpha" and x["case_id"] == "case-01"][0]
+            self.assertEqual(alpha_latest["review_id"], amended_rec["review_id"])
+            self.assertAlmostEqual(alpha_latest["total"], 24.5)
+
+            # 5) 查缺模式（文本与 JSON）：返回准确清单且零分数、零评语、零其他评委泄露
+            r_chk_txt = subprocess.run(
+                [sys.executable, submit_script,
+                 "--pack-dir", str(pack_dir), "--judge-id", "judge-alpha",
+                 "--review-log", str(log_file), "--check-missing"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+            )
+            self.assertEqual(r_chk_txt.returncode, 0, r_chk_txt.stdout + r_chk_txt.stderr)
+            r_chk_json = subprocess.run(
+                [sys.executable, submit_script,
+                 "--pack-dir", str(pack_dir), "--judge-id", "judge-alpha",
+                 "--review-log", str(log_file), "--check-missing", "--json"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+            )
+            self.assertEqual(r_chk_json.returncode, 0, r_chk_json.stdout + r_chk_json.stderr)
+            payload = json.loads(r_chk_json.stdout)
+            self.assertEqual(payload["submitted_cases"], ["case-01"])
+            self.assertEqual(payload["missing_cases"], ["case-02", "case-03"])
+            self.assertFalse(payload["complete"])
+
+            combined_out = r_chk_txt.stdout + "\n" + r_chk_json.stdout
+            for forbidden in (
+                "judge-other-secret",
+                "secret-judge-model-99",
+                "SECRET_EVIDENCE_TOKEN",
+                "SECRET_NOTE_TOKEN",
+                "ALPHA_EVIDENCE_UNIQUE",
+                "ALPHA_NOTE_UNIQUE",
+                "10.25",
+                "9.25",
+                "8.25",
+                "24.5",
+                "27.75",
+                "D1",
+                "D2",
+                "D3",
+            ):
+                self.assertNotIn(forbidden, combined_out, f"查缺输出严禁泄露敏感字段或他评信息: {forbidden}")
 
 
 class TestObjectiveCacheAndMultiRunFinalize(unittest.TestCase):
@@ -469,8 +649,14 @@ class TestObjectiveCacheAndMultiRunFinalize(unittest.TestCase):
             self.assertIn("| Alpha-s2 |", md1)
             self.assertIn("**算术平均（2局）**", md1)
 
-            # 评委对 Alpha-s1 执行 --update 重评（D 从 22 调高至 26 -> Alpha-s1 总76，两局均值升至 80.00 反超 Beta 79.00）
+            # 校验自动生成的 SUBMIT.md 不暴露人工纠错覆盖参数，且包含查缺指引
             pdir_a1, cid_a1 = run_pack_case["Alpha-s1"]
+            submit_md_text = (pdir_a1 / "SUBMIT.md").read_text(encoding="utf-8")
+            self.assertNotIn("--update", submit_md_text)
+            self.assertNotIn("--allow-overwrite", submit_md_text)
+            self.assertIn("--check-missing", submit_md_text)
+
+            # 维护侧对 Alpha-s1 执行人工纠错更正（必须同时传 --allow-overwrite 与非空 --reason）
             rejudge = subprocess.run(
                 [sys.executable, str(ROOT / "src" / "scoring" / "judge_submit.py"),
                  "--pack-dir", str(pdir_a1), "--case-id", cid_a1,
@@ -478,7 +664,8 @@ class TestObjectiveCacheAndMultiRunFinalize(unittest.TestCase):
                  "--D1", "9.5", "--D2", "8.5", "--D3", "8.0",
                  "--evidence", "[重评复核] C1-C5 全部严丝合缝，调增 D1/D2/D3",
                  "--note", "最强反证：子集和回溯剪枝可继续优化",
-                 "--review-log", str(review_log_path), "--update"],
+                 "--review-log", str(review_log_path),
+                 "--allow-overwrite", "--reason", "硬事实漏判：复核源码确认 C1-C5 全部属实"],
                 capture_output=True, text=True, encoding="utf-8", errors="replace",
             )
             self.assertEqual(rejudge.returncode, 0, rejudge.stdout + rejudge.stderr)

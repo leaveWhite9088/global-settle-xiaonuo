@@ -168,8 +168,49 @@ def aggregate_reviews(reviews: list[dict], mode: str = "mean") -> list[dict]:
     return out
 
 
-def append_review(log_path: str | Path | None, record: dict, reject_duplicate: bool = True) -> dict:
-    """原子追加单条评审记录；默认防误触拦截重复提交，传 reject_duplicate=False 支持评委随时重评覆盖本人旧分。"""
+def list_judge_case_status(
+    log_path: str | Path | None,
+    pack_id: str,
+    case_ids: list[str],
+    judge_id: str,
+) -> dict:
+    """只读查缺：仅返回指定评委在指定匿名包下的已提交与未提交 case_id 清单，严禁暴露任何分数、评语或其他评委信息。"""
+    pid = (pack_id or "").strip()
+    jid = (judge_id or "").strip()
+    if not pid or not jid:
+        raise ReviewLogError("pack_id 与 judge_id 不能为空")
+    ordered_cases = [str(c).strip() for c in case_ids if str(c).strip()]
+    case_set = set(ordered_cases)
+    submitted_set: set[str] = set()
+    for rec in read_reviews(log_path):
+        if rec.get("pack_id") == pid and rec.get("judge_id") == jid and rec.get("case_id") in case_set:
+            submitted_set.add(rec["case_id"])
+    submitted = [cid for cid in ordered_cases if cid in submitted_set]
+    missing = [cid for cid in ordered_cases if cid not in submitted_set]
+    return {
+        "pack_id": pid,
+        "judge_id": jid,
+        "total_cases": len(ordered_cases),
+        "submitted_cases": submitted,
+        "missing_cases": missing,
+        "complete": len(missing) == 0,
+    }
+
+
+def append_review(
+    log_path: str | Path | None,
+    record: dict,
+    reject_duplicate: bool = True,
+    *,
+    allow_overwrite: bool | None = None,
+    overwrite_reason: str | None = None,
+) -> dict:
+    """原子追加单条评审记录。
+
+    默认按 (pack_id, case_id, judge_id) 严格执行「一案一评」防重；
+    仅当显式开启 allow_overwrite=True（或 reject_duplicate=False）且提供非空更正原因时，
+    才允许追加更正记录，并自动写入 revision、supersedes_review_id 与 overwrite_reason 审计字段。
+    """
     path = Path(log_path or DEFAULT_LOG)
     rec = dict(record)
     rec.setdefault("schema_version", SCHEMA_VERSION)
@@ -180,20 +221,35 @@ def append_review(log_path: str | Path | None, record: dict, reject_duplicate: b
     rec["D3"] = round(float(rec["D3"]), 2)
     rec["total"] = round(rec["D1"] + rec["D2"] + rec["D3"], 2)
     validate_review(rec)
+
+    overwrite_allowed = (not reject_duplicate) if allow_overwrite is None else bool(allow_overwrite)
+    raw_reason = overwrite_reason if overwrite_reason is not None else rec.get("overwrite_reason")
+    clean_reason = str(raw_reason).strip() if isinstance(raw_reason, str) else ""
+
     with file_lock(path):
         existing = read_reviews(path)
         key = (rec["pack_id"], rec["case_id"], rec["judge_id"])
         prior_same_judge = [x for x in existing if (x["pack_id"], x["case_id"], x["judge_id"]) == key]
         if prior_same_judge:
-            if reject_duplicate:
+            if not overwrite_allowed:
+                prev_id = prior_same_judge[-1].get("review_id", "")
                 raise DuplicateReviewError(
-                    f"该评委（{rec['judge_id']}）已提交过 pack={rec['pack_id']} case={rec['case_id']}；"
-                    "如需重评修改打分，请显式附加 --update 重新提交。"
+                    f"该评委（{rec['judge_id']}）已提交过 pack={rec['pack_id']} case={rec['case_id']}"
+                    f"（已有记录 review_id={prev_id}）。正常流程严格执行一评委一案一评；"
+                    "如需降低主观波动请引入其他模型家族的新评委取均值，切勿同评委重复打分。"
+                )
+            if not clean_reason:
+                raise ReviewLogError(
+                    "显式纠错覆盖必须提供非空的更正原因（overwrite_reason / --reason），"
+                    "如“硬事实漏判”或“锚点修订”。"
                 )
             rec["revision"] = len(prior_same_judge) + 1
             rec["supersedes_review_id"] = prior_same_judge[-1].get("review_id")
+            rec["overwrite_reason"] = clean_reason
         else:
             rec["revision"] = 1
+            rec.pop("overwrite_reason", None)
+            rec.pop("supersedes_review_id", None)
         with path.open("a", encoding="utf-8", newline="\n") as f:
             f.write(json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n")
             f.flush()

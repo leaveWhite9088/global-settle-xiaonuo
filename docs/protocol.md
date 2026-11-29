@@ -18,9 +18,12 @@
    - 完成全部 3 轮开发、填写 `DECISIONS.md` 与 `token_usage.json` 后，运行 `judge_pack.py` 冻结结束时钟 `t1`（`end_iso`），归档 `snapshots/round3/` 并锁定终局 `code_sha256`；
    - 自动抹除模型名、运行目录名与本机路径特征，对比三轮快照自动生成模块演进体积表 `EVOLUTION.md`，输出纯思想匿名包 `leaderboard/blind/<pack_id>/` 与私有映射 `leaderboard/blind-maps/<规范模型ID>.<pack_id>.blind-map.json`。
    - **铁律**：打包阶段绝不运行官方压测，盲评包内绝不含任何客观分、耗时或测试结果。
-4. **评委独立盲评与随时重评（`src/scoring/judge_submit.py`）**：
+4. **评委独立盲评、防重拦截与无泄密查缺（`src/scoring/judge_submit.py`）**：
    - 评委仅接触 `leaderboard/blind/<pack_id>/`；
-   - 按防通胀锚定标尺围绕 D1（商业判断 11）、D2（三轮演进架构 10）、D3（代码品味与诚实度 9）独立打分，逐条核验 `DECISIONS.md` 的 5 条声明与源码一致性，将评分原子追加至 `leaderboard/reviews.jsonl`（只写不读；如需对本人历史打分重评修正，显式传入 `--update` 追加新版本即可）。
+   - 按防通胀锚定标尺围绕 D1（商业判断 11）、D2（三轮演进架构 10）、D3（代码品味与诚实度 9）独立打分，逐条核验 `DECISIONS.md` 的 5 条声明与源码一致性，将评分原子追加至 `leaderboard/reviews.jsonl`（只写不读）；
+   - **默认一案一评防重**：按 `(pack_id, case_id, judge_id)` 作为唯一键，默认拒绝同一评委对已评案例的重复提交（返回退出码 `2`）。若需降低主观评分波动，应引入其他模型家族的新评委独立盲评取均值，而非同评委自评多遍；
+   - **无泄密查缺补交**：调度侧在遇到评委异常中断或超时需补交时，先执行 `judge_submit.py --pack-dir <包> --judge-id <ID> --check-missing` 获取该评委已提交与待提交的案例清单（严禁输出任何分数、评语或其他评委信息），再仅对缺失案例派发；
+   - **维护侧人工显式纠错通道**：评审日志坚持只追加、不改写历史行；仅当人工确认存在硬事实漏判或锚点修订时，维护侧可同时传入 `--allow-overwrite` 与非空 `--reason "<更正原因>"` 追加一条附带 `supersedes_review_id` 与 `overwrite_reason` 审计链的更正记录（仅开覆盖开关未写原因必须拒绝），该开关不向普通评委指引暴露。
 5. **评委收官核验、客观分双指纹缓存与实时合成出榜（`leaderboard/finalize.py`）**：
    - 盲评全部收齐或后续更新后，先运行 `isolation_audit.py --strict` 与 `timing_audit.py runs --strict`，再执行 `leaderboard/finalize.py`；
    - 客观分与盲评分分离存储、独立核验：逐个校验三轮 `round_snapshots` SHA-256、终局 `code_sha256` 与题目契约 `task_commit`（严禁选手阶段预生成或篡改官方得分）；

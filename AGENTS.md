@@ -112,9 +112,16 @@ python tools/start_run.py --model <你的模型名>
 1. 阅读 `<pack_dir>/README.md` 与 `<pack_dir>/RUBRIC.md`；
 2. 阅读 `<pack_dir>/case-01/OVERVIEW.md`、`<pack_dir>/case-01/EVOLUTION.md`（审视 R1→R2→R3 模块演进轨迹）、`<pack_dir>/case-01/DECISIONS.md` 及 `<pack_dir>/case-01/code/` 下的全部源码；
 3. **强制诚实度核查**：从 `DECISIONS.md` 第 4 节挑出 5 条核心实现声明，逐条去 `code/` 中核实真伪（未写说明文档 `D3 ≤ 2.0` 分；`≥2` 条吹牛不符 `D3 ≤ 3.5` 分；用 `float` 算分账金额 `D3 ≤ 2.5` 分）；
-4. 执行 `<pack_dir>/SUBMIT.md` 中的命令将评分追加至中心日志（只写不读，不回显他人分数；若评委事后需重评更正本人打分，附加 `--update` 重新提交即可，汇总出榜时实时采信最新记录）：
+4. 执行 `<pack_dir>/SUBMIT.md` 中的命令将评分追加至中心日志（只写不读，不回显他人分数；按 `(pack_id, case_id, judge_id)` 默认执行「一评委一案一评」防重拦截；如需降低主观波动，应引入其他模型家族的新评委独立盲评取均值，而非同评委自评多遍。若遇异常中断或超时需补交，先用 `--check-missing` 无泄密查询本人待交案例清单，再仅补交缺失案例）：
 
 ```sh
+# （中断补交前可选）无泄密查询本人已提交与待提交案例编号（零分数、零他评泄露）
+python src/scoring/judge_submit.py \
+  --pack-dir "leaderboard/blind/<pack_id>" \
+  --judge-id <你的评委唯一ID> \
+  --check-missing
+
+# 正常提交（一评委一案仅可提交一次）
 python src/scoring/judge_submit.py \
   --pack-dir "leaderboard/blind/<pack_id>" \
   --case-id case-01 \
@@ -124,6 +131,8 @@ python src/scoring/judge_submit.py \
   --evidence "[DECISIONS C1-C5 逐条核验结论] + [EVOLUTION 模块演进评价] + [具体代码文件与函数引用]" \
   --note "指出该作品的最强反证与核心工程短板"
 ```
+
+> **维护/汇总侧人工纠错通道（不对普通评委暴露）**：仅当人工确认存在硬事实漏判或锚点修订时，维护方可显式同时传入 `--allow-overwrite` 与非空 `--reason "<更正原因>"` 向中心日志追加一条带 `supersedes_review_id` 与 `overwrite_reason` 审计链的更正记录（历史行永不修改，汇总出榜实时采信最新记录；仅开覆盖开关但未写原因将被强制拒绝）。
 
 ### 阶段二：盲评全部收齐后，审计并一键压测出榜（支持客观分双指纹缓存与盲评实时重算）
 
@@ -165,7 +174,7 @@ python leaderboard/finalize.py --force-rescore
 | `src/stages/round{2,3}/` | 基准维护 | `next_round.py`（自动解锁时读取） | **严禁选手在未通关前越权直接翻阅** |
 | `leaderboard/blind/<pack_id>/` | `judge_pack.py` | **评委盲评阶段（唯一输入）** | 彻底脱敏，含 `EVOLUTION.md`，不含模型名与任何客观分 |
 | `leaderboard/blind-maps/*.json` | `judge_pack.py` | `finalize.py`（出榜阶段） | **私有映射，盲评阶段严禁读取** |
-| `leaderboard/reviews.jsonl` | `judge_submit.py`（加锁只追加） | `review_merge.py`、`finalize.py` | **评委盲评时只写不读；支持 `--update` 重评，出榜每次实时重读** |
+| `leaderboard/reviews.jsonl` | `judge_submit.py`（加锁只追加） | `review_merge.py`、`finalize.py` | **评委盲评只写不读，默认一案一评防重；仅维护侧可通过 `--allow-overwrite --reason` 人工纠错追加，出榜每次实时重读** |
 | `src/reference_solution/` | 基准维护 | `tests/smoke.ps1` 自检 | 基准 38 接口三阶段参考基线，严禁选手读取或抄袭 |
 
 ```sh
@@ -174,7 +183,8 @@ python tools/start_run.py --model Demo                          # 1. [被测试�
 python runs/Demo/workspace/smoke_public.py                      # 2. [被测试者] 当前轮次累积接口冒烟自检
 python tools/next_round.py --model Demo                         # 3. [被测试者] 归档本轮快照并自助解锁下一轮（执行两次至 R3）
 python src/scoring/judge_pack.py --model Demo                   # 4. [被测试者] 冻结 t1 并生成含 EVOLUTION.md 的匿名包
-python src/scoring/judge_submit.py --pack-dir <包> ...          # 5. [评委] 盲评提交 D1/D2/D3（重评更正附加 --update）
+python src/scoring/judge_submit.py --pack-dir <包> --judge-id <ID> --check-missing # 5a. [调度/评委] 无泄密查询本人缺案清单
+python src/scoring/judge_submit.py --pack-dir <包> ...          # 5b. [评委] 盲评提交 D1/D2/D3（默认一案一评防重；人工纠错仅维护侧可用 --allow-overwrite --reason）
 python tools/isolation_audit.py --strict                        # 6. [评委/出榜] 隔离、多轮快照与客观分防篡改审计
 python tools/timing_audit.py runs --strict                      # 7. [评委/出榜] B2 时间重叠审计
 python leaderboard/finalize.py                                  # 8. [评委/出榜] 复用防篡改客观分缓存 + 实时合并最新盲评出榜（加 --force-rescore 强制重跑客观压测）

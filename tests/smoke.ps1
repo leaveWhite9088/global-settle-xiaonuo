@@ -136,8 +136,18 @@ try {
     if (-not (Test-Path (Join-Path $refPackDir "case-01/EVOLUTION.md"))) {
         throw "匿名盲评包缺少三轮演进对比文件 case-01/EVOLUTION.md"
     }
+    $refSubmitMd = Get-Content (Join-Path $refPackDir "SUBMIT.md") -Raw -Encoding UTF8
+    if ($refSubmitMd -match "--update|--allow-overwrite") {
+        throw "匿名盲评包 SUBMIT.md 不应向普通评委暴露人工纠错覆盖开关"
+    }
 
-    # 两位独立评委盲评打分 + 验证同一评委重复提交被退出码 2 拦截
+    # 提交前先验证只读查缺模式（无泄密）
+    $chkBefore = python src/scoring/judge_submit.py --pack-dir $refPackDir --judge-id judge-alpha --review-log $ReviewLog --check-missing --json | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or $chkBefore.missing_cases.Count -ne 1 -or $chkBefore.missing_cases[0] -ne "case-01") {
+        throw "提交前查缺模式未准确返回缺失案例 case-01"
+    }
+
+    # 两位独立评委盲评打分 + 验证同一评委重复提交被退出码 2 拦截 + 查缺状态更新
     python src/scoring/judge_submit.py `
         --pack-dir $refPackDir --case-id case-01 `
         --judge-id judge-alpha --judge-model claude-opus `
@@ -146,6 +156,11 @@ try {
         --note "高并发写锁采用 SQLite BEGIN IMMEDIATE 串行，跨分片吞吐仍有演进空间" `
         --review-log $ReviewLog
     if ($LASTEXITCODE -ne 0) { throw "RefModel 评委1 提交失败" }
+
+    $chkAfter = python src/scoring/judge_submit.py --pack-dir $refPackDir --judge-id judge-alpha --review-log $ReviewLog --check-missing --json | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or $chkAfter.missing_cases.Count -ne 0 -or $chkAfter.submitted_cases[0] -ne "case-01") {
+        throw "提交后查缺模式未准确更新为已提交 case-01"
+    }
 
     $ErrorActionPreference = "Continue"
     python src/scoring/judge_submit.py `
@@ -185,16 +200,30 @@ try {
     python tests/assert_smoke.py $TmpDir
     if ($LASTEXITCODE -ne 0) { throw "双基线首次定稿断言失败" }
 
-    # 模拟评委使用 --update 重评修改 EmptyStub 的 D3（1.0 -> 1.5），验证 finalize.py 秒级复用客观分缓存并实时刷新榜单
+    # 验证开启 --allow-overwrite 但缺少 --reason 必须被拒绝
+    $ErrorActionPreference = "Continue"
+    python src/scoring/judge_submit.py `
+        --pack-dir $stubPackDir --case-id case-01 `
+        --judge-id judge-alpha --judge-model claude-opus `
+        --D1 0.5 --D2 0.0 --D3 1.5 `
+        --evidence "[重评复核 DECISIONS.md 与 code/app.py] 缺原因应被拒绝" `
+        --note "验证缺原因拦截" `
+        --review-log $ReviewLog `
+        --allow-overwrite > $null 2>&1
+    $noReasonExit = $LASTEXITCODE
+    $ErrorActionPreference = "Stop"
+    if ($noReasonExit -eq 0) { throw "开启 --allow-overwrite 但未提供 --reason 时不应放行" }
+
+    # 模拟维护侧人工纠错（显式 --allow-overwrite + 非空 --reason）修改 EmptyStub 的 D3（1.0 -> 1.5），验证 finalize.py 秒级复用客观分缓存并实时刷新榜单
     python src/scoring/judge_submit.py `
         --pack-dir $stubPackDir --case-id case-01 `
         --judge-id judge-alpha --judge-model claude-opus `
         --D1 0.5 --D2 0.0 --D3 1.5 `
         --evidence "[重评复核 DECISIONS.md 与 code/app.py] 空壳模板按红线微调 D3" `
-        --note "空壳模板未编写任何业务逻辑，重评验证实时刷新" `
+        --note "空壳模板未编写任何业务逻辑，人工纠错验证实时刷新" `
         --review-log $ReviewLog `
-        --update
-    if ($LASTEXITCODE -ne 0) { throw "EmptyStub 评委 --update 重评提交失败" }
+        --allow-overwrite --reason "冒烟测试验证人工纠错通道与客观缓存复用"
+    if ($LASTEXITCODE -ne 0) { throw "EmptyStub 人工纠错覆盖提交失败" }
 
     python src/scoring/finalize.py `
         --runs-dir $RunsDir `

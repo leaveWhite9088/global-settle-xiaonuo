@@ -4,7 +4,7 @@
   "model_inputs": [
     "minimax-m3.1-flash"
   ],
-  "finalized_at": "2026-11-24T12:15:46+08:00",
+  "finalized_at": "2026-11-27T18:02:28+08:00",
   "scoring_sha256": "c32401265e69f0745faa04147b31caae0d764c624336e2edccdd1f34285eac8b",
   "blind_pack_ids": [
     "f18a184af13f"

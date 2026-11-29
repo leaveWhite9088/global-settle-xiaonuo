@@ -4,7 +4,7 @@
   "model_inputs": [
     "kimi-k3.1-pro"
   ],
-  "finalized_at": "2026-11-24T12:15:46+08:00",
+  "finalized_at": "2026-11-27T18:02:28+08:00",
   "scoring_sha256": "c32401265e69f0745faa04147b31caae0d764c624336e2edccdd1f34285eac8b",
   "blind_pack_ids": [
     "cfe252843375"
@@ -15,8 +15,8 @@
   "summary": {
     "runs_total": 1,
     "runs_scored": 1,
-    "objective_cache_hits": 0,
-    "objective_evaluated": 1,
+    "objective_cache_hits": 1,
+    "objective_evaluated": 0,
     "judge_reviews": 1
   },
   "runs": [
@@ -28,7 +28,7 @@
       "code_commit": "fd0fdbb631fc",
       "scoring_sha256": "c32401265e69f0745faa04147b31caae0d764c624336e2edccdd1f34285eac8b",
       "deliverable_sha256": "f9f694e8f6f68958616f7db39101dc46d8db8f5f6a233a795186a67a6581e371",
-      "objective_cache_hit": false,
+      "objective_cache_hit": true,
       "objective_scored_at": "2026-11-24T12:15:46+08:00",
       "integrity_ok": true,
       "not_implemented": false,

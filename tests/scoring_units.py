@@ -393,6 +393,188 @@ class TestModelIdentityAndReviewLog(unittest.TestCase):
             ):
                 self.assertNotIn(forbidden, combined_out, f"查缺输出严禁泄露敏感字段或他评信息: {forbidden}")
 
+    def test_tolerant_judge_identity_normalization_and_anti_rename(self):
+        # 1) 正例：同一评委的多种写法（角色前后缀、大小写、分隔符、8位日期戳、字母数字位置变化）归并为同一指纹
+        same_variants = [
+            "judge-gemini-4-argon",
+            "gemini-4-argon",
+            "gemini4-argon",
+            "geminiargon4",
+            "Gemini_4_Argon",
+            "gemini-4-argon-20261129",
+            "blind-reviewer-gemini-4-argon",
+            "评委-gemini-4-argon-评审",
+        ]
+        fps = {review_log.canonical_judge_fingerprint(v) for v in same_variants}
+        self.assertEqual(len(fps), 1, f"同一评委多种写法应归并为单一指纹，实际: {fps}")
+
+        # 2) 反例：不同模型、不同版本号（含 5.3 vs 3.5）必须保持区分
+        self.assertNotEqual(
+            review_log.canonical_judge_fingerprint("gemini-4-argon"),
+            review_log.canonical_judge_fingerprint("gemini-4-carbon"),
+        )
+        self.assertNotEqual(
+            review_log.canonical_judge_fingerprint("glm-5.3"),
+            review_log.canonical_judge_fingerprint("glm-3.5"),
+        )
+        self.assertNotEqual(
+            review_log.canonical_judge_fingerprint("kimi-k3.1-pro"),
+            review_log.canonical_judge_fingerprint("kimi-k1.3-pro"),
+        )
+        self.assertNotEqual(
+            review_log.canonical_judge_fingerprint("glm-5.3"),
+            review_log.canonical_judge_fingerprint("glm-5.3-flash"),
+        )
+
+        # 3) 防换名重评 + 人工评委例外 + 查缺识别 + 汇总去重
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            pack_dir = base / "blind" / "cafebabe5678"
+            pack_dir.mkdir(parents=True)
+            manifest = {
+                "schema_version": 2,
+                "pack_id": "cafebabe5678",
+                "blind": True,
+                "rubric": "RUBRIC.md",
+                "cases": [{"case_id": "case-01"}, {"case_id": "case-02"}],
+            }
+            (pack_dir / "pack.json").write_text(json.dumps(manifest), encoding="utf-8")
+            log_file = base / "reviews.jsonl"
+            submit_script = str(ROOT / "src" / "scoring" / "judge_submit.py")
+
+            # 初次以 judge-gemini-4-argon 提交 case-01
+            rec1 = review_log.append_review(
+                log_file,
+                {
+                    "judge_id": "judge-gemini-4-argon",
+                    "judge_model": "Gemini 4 Argon",
+                    "pack_id": "cafebabe5678",
+                    "case_id": "case-01",
+                    "D1": 8.0,
+                    "D2": 7.5,
+                    "D3": 7.0,
+                    "evidence": "[初评] C1-C5 核验",
+                    "note": "初评反证说明",
+                },
+            )
+
+            # 换 judge_id 写法（即使 model 不同或相同）必须被拦截
+            for alias_id in ("gemini-4-argon", "gemini4-argon", "geminiargon4", "Gemini_4_Argon", "gemini-4-argon-20261129"):
+                with self.assertRaises(review_log.DuplicateReviewError, msg=f"换写法 {alias_id} 应被防重拦截"):
+                    review_log.append_review(
+                        log_file,
+                        {
+                            "judge_id": alias_id,
+                            "judge_model": "other-label",
+                            "pack_id": "cafebabe5678",
+                            "case_id": "case-01",
+                            "D1": 8.5,
+                            "D2": 8.0,
+                            "D3": 7.5,
+                        },
+                    )
+
+            # 彻底换 judge_id 但使用同一非人工模型名，也必须被防重拦截
+            r_rename_model = subprocess.run(
+                [sys.executable, submit_script,
+                 "--pack-dir", str(pack_dir), "--case-id", "case-01",
+                 "--judge-id", "judge-fresh-alias", "--judge-model", "gemini4-argon-20261129",
+                 "--D1", "8.5", "--D2", "8.0", "--D3", "7.5",
+                 "--evidence", "[换名重评测试] 应因归一化模型名命中被拒",
+                 "--note", "换名重评拦截验证",
+                 "--review-log", str(log_file)],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+            )
+            self.assertEqual(r_rename_model.returncode, 2, r_rename_model.stdout + r_rename_model.stderr)
+
+            # 不同模型（carbon）正常放行
+            review_log.append_review(
+                log_file,
+                {
+                    "judge_id": "judge-gemini-4-carbon",
+                    "judge_model": "Gemini 4 Carbon",
+                    "pack_id": "cafebabe5678",
+                    "case_id": "case-01",
+                    "D1": 9.0,
+                    "D2": 8.5,
+                    "D3": 8.0,
+                },
+            )
+
+            # 不同人工评委即使 judge_model 都是 human，也必须各自独立放行、不被误合并
+            review_log.append_review(
+                log_file,
+                {
+                    "judge_id": "alice",
+                    "judge_model": "human",
+                    "pack_id": "cafebabe5678",
+                    "case_id": "case-01",
+                    "D1": 8.0,
+                    "D2": 8.0,
+                    "D3": 7.0,
+                },
+            )
+            review_log.append_review(
+                log_file,
+                {
+                    "judge_id": "bob",
+                    "judge_model": "human",
+                    "pack_id": "cafebabe5678",
+                    "case_id": "case-01",
+                    "D1": 7.0,
+                    "D2": 7.0,
+                    "D3": 6.0,
+                },
+            )
+
+            # 查缺模式：用别名 judge-id 或新 judge-id + 同一非人工模型名均能准确识别 case-01 已提交
+            r_chk_alias = subprocess.run(
+                [sys.executable, submit_script,
+                 "--pack-dir", str(pack_dir), "--judge-id", "geminiargon4",
+                 "--review-log", str(log_file), "--check-missing", "--json"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+            )
+            self.assertEqual(r_chk_alias.returncode, 0, r_chk_alias.stdout + r_chk_alias.stderr)
+            st_alias = json.loads(r_chk_alias.stdout)
+            self.assertEqual(st_alias["submitted_cases"], ["case-01"])
+            self.assertEqual(st_alias["missing_cases"], ["case-02"])
+
+            r_chk_model = subprocess.run(
+                [sys.executable, submit_script,
+                 "--pack-dir", str(pack_dir), "--judge-id", "judge-fresh-alias",
+                 "--judge-model", "Gemini_4_Argon",
+                 "--review-log", str(log_file), "--check-missing", "--json"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+            )
+            self.assertEqual(r_chk_model.returncode, 0, r_chk_model.stdout + r_chk_model.stderr)
+            st_model = json.loads(r_chk_model.stdout)
+            self.assertEqual(st_model["submitted_cases"], ["case-01"])
+            self.assertEqual(st_model["missing_cases"], ["case-02"])
+
+            # 汇总去重：显式纠错时即使换用别名 judge_id，仍能关联上一条记录并在 dedupe_latest 中合并为同一评委
+            rec1_fix = review_log.append_review(
+                log_file,
+                {
+                    "created_at": rec1["created_at"],
+                    "judge_id": "Gemini_4_Argon",
+                    "judge_model": "gemini4-argon",
+                    "pack_id": "cafebabe5678",
+                    "case_id": "case-01",
+                    "D1": 9.0,
+                    "D2": 8.0,
+                    "D3": 7.5,
+                },
+                allow_overwrite=True,
+                overwrite_reason="锚点修订：统一复核标尺",
+            )
+            self.assertEqual(rec1_fix["supersedes_review_id"], rec1["review_id"])
+            used, dup_cnt = review_log.dedupe_latest(review_log.read_reviews(log_file))
+            self.assertEqual(dup_cnt, 1)
+            # 有效评委应为 4 位：argon(已去重取最新)、carbon、alice(human)、bob(human)
+            self.assertEqual(len(used), 4)
+            agg = review_log.aggregate_reviews(used, mode="mean")
+            self.assertEqual(agg[0]["judge_count"], 4)
+
 
 class TestObjectiveCacheAndMultiRunFinalize(unittest.TestCase):
     def test_objective_cache_fingerprints_and_tamper_guard(self):

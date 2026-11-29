@@ -7,6 +7,7 @@ from pathlib import Path
 import datetime
 import json
 import os
+import re
 import statistics
 import time
 import uuid
@@ -117,16 +118,109 @@ def _created_epoch(iso_str: str | None) -> float:
         return 0.0
 
 
+_DATE_STAMP_RE = re.compile(r"(?<!\d)(?:19|20)\d{6}(?!\d)")
+_ROLE_CN_RE = re.compile(r"(?:评委|评审)")
+_ROLE_EN_EDGE_START_RE = re.compile(r"^(?:judge|reviewer|blind)[\s\-_.:/]*")
+_ROLE_EN_EDGE_END_RE = re.compile(r"[\s\-_.:/]*(?:judge|reviewer|blind)$")
+_ROLE_EN_BOUNDARY_RE = re.compile(r"(?<![a-z])(?:judge|reviewer|blind)(?![a-z])")
+_VERSION_SEG_RE = re.compile(r"\d+(?:\.\d+)*")
+_HUMAN_MODEL_KEYWORDS = frozenset({
+    "human",
+    "manual",
+    "person",
+    "expert",
+    "staff",
+    "reviewer",
+    "人工",
+    "人类",
+    "专家",
+    "评审员",
+})
+
+
+def canonical_judge_fingerprint(raw: str | None) -> str:
+    """将评委标识或模型名归一化为宽容指纹：小写、去角色前后缀、去 8 位日期戳，提取字母骨架 + 排序版本号/数字段。"""
+    text = (raw or "").strip().lower()
+    if not text:
+        return ""
+    cleaned = _DATE_STAMP_RE.sub(" ", text)
+    cleaned = _ROLE_CN_RE.sub(" ", cleaned)
+    prev = None
+    while prev != cleaned:
+        prev = cleaned
+        cleaned = _ROLE_EN_EDGE_START_RE.sub("", cleaned.strip())
+        cleaned = _ROLE_EN_EDGE_END_RE.sub("", cleaned.strip())
+    cleaned = _ROLE_EN_BOUNDARY_RE.sub(" ", cleaned)
+
+    versions = sorted(_VERSION_SEG_RE.findall(cleaned))
+    letters = "".join(ch for ch in cleaned if ch.isalpha())
+    if not letters and not versions:
+        fallback = "".join(ch for ch in text if ch.isalnum())
+        return fallback
+    return f"{letters}#{','.join(versions)}"
+
+
+def is_human_judge_model(judge_model: str | None) -> bool:
+    """判断评委模型字段是否表示人工评委（人工评委不做模型名归一合并，避免误伤不同人类评委）。"""
+    text = (judge_model or "").strip().lower()
+    if not text:
+        return True
+    tokens = [tok for tok in re.split(r"[\s\-_.:/()（）]+", text) if tok]
+    if any(tok in _HUMAN_MODEL_KEYWORDS for tok in tokens):
+        return True
+    return any(kw in text for kw in ("人工", "人类", "专家", "评审员"))
+
+
+def same_judge_identity(
+    judge_id_a: str | None,
+    judge_model_a: str | None,
+    judge_id_b: str | None,
+    judge_model_b: str | None,
+) -> bool:
+    """判断两条评审信息是否属于同一逻辑评委：比对归一化评委标识，并同步比对非人工评委的归一化模型名。"""
+    fp_id_a = canonical_judge_fingerprint(judge_id_a)
+    fp_id_b = canonical_judge_fingerprint(judge_id_b)
+    if fp_id_a and fp_id_b and fp_id_a == fp_id_b:
+        return True
+    if not is_human_judge_model(judge_model_a) and not is_human_judge_model(judge_model_b):
+        fp_m_a = canonical_judge_fingerprint(judge_model_a)
+        fp_m_b = canonical_judge_fingerprint(judge_model_b)
+        if fp_m_a and fp_m_b and fp_m_a == fp_m_b:
+            return True
+    return False
+
+
 def dedupe_latest(reviews: list[dict]) -> tuple[list[dict], int]:
-    """同一 (pack_id, case_id, judge_id) 仅保留最新生效的一条（同秒追加按日志物理顺序以最后追加为准）。"""
-    by_key: dict[tuple[str, str, str], tuple[tuple[float, int], dict]] = {}
+    """同一 (pack_id, case_id) 内按宽容评委身份（含非人工模型名归一）去重，仅保留最新生效的一条。"""
+    groups_by_case: dict[tuple[str, str], list[tuple[tuple[float, int], dict]]] = {}
     for idx, rec in enumerate(reviews):
-        key = (rec["pack_id"], rec["case_id"], rec["judge_id"])
+        case_key = (rec["pack_id"], rec["case_id"])
         rank = (_created_epoch(rec.get("created_at")), idx)
-        prev = by_key.get(key)
-        if prev is None or rank >= prev[0]:
-            by_key[key] = (rank, rec)
-    kept = [pair[1] for pair in by_key.values()]
+        case_groups = groups_by_case.setdefault(case_key, [])
+        matched_indices = [
+            gi
+            for gi, (_, rep) in enumerate(case_groups)
+            if same_judge_identity(
+                rec.get("judge_id"),
+                rec.get("judge_model"),
+                rep.get("judge_id"),
+                rep.get("judge_model"),
+            )
+        ]
+        if not matched_indices:
+            case_groups.append((rank, rec))
+        else:
+            best_rank, best_rec = rank, rec
+            for gi in matched_indices:
+                r_old, rec_old = case_groups[gi]
+                if r_old > best_rank:
+                    best_rank, best_rec = r_old, rec_old
+            primary = matched_indices[0]
+            case_groups[primary] = (best_rank, best_rec)
+            for gi in reversed(matched_indices[1:]):
+                case_groups.pop(gi)
+
+    kept = [pair[1] for case_groups in groups_by_case.values() for pair in case_groups]
     return kept, len(reviews) - len(kept)
 
 
@@ -173,6 +267,7 @@ def list_judge_case_status(
     pack_id: str,
     case_ids: list[str],
     judge_id: str,
+    judge_model: str | None = None,
 ) -> dict:
     """只读查缺：仅返回指定评委在指定匿名包下的已提交与未提交 case_id 清单，严禁暴露任何分数、评语或其他评委信息。"""
     pid = (pack_id or "").strip()
@@ -183,7 +278,9 @@ def list_judge_case_status(
     case_set = set(ordered_cases)
     submitted_set: set[str] = set()
     for rec in read_reviews(log_path):
-        if rec.get("pack_id") == pid and rec.get("judge_id") == jid and rec.get("case_id") in case_set:
+        if rec.get("pack_id") != pid or rec.get("case_id") not in case_set:
+            continue
+        if same_judge_identity(jid, judge_model, rec.get("judge_id"), rec.get("judge_model")):
             submitted_set.add(rec["case_id"])
     submitted = [cid for cid in ordered_cases if cid in submitted_set]
     missing = [cid for cid in ordered_cases if cid not in submitted_set]
@@ -228,8 +325,18 @@ def append_review(
 
     with file_lock(path):
         existing = read_reviews(path)
-        key = (rec["pack_id"], rec["case_id"], rec["judge_id"])
-        prior_same_judge = [x for x in existing if (x["pack_id"], x["case_id"], x["judge_id"]) == key]
+        prior_same_judge = [
+            x
+            for x in existing
+            if x["pack_id"] == rec["pack_id"]
+            and x["case_id"] == rec["case_id"]
+            and same_judge_identity(
+                rec.get("judge_id"),
+                rec.get("judge_model"),
+                x.get("judge_id"),
+                x.get("judge_model"),
+            )
+        ]
         if prior_same_judge:
             if not overwrite_allowed:
                 prev_id = prior_same_judge[-1].get("review_id", "")

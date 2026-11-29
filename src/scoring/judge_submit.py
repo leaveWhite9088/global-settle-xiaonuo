@@ -105,7 +105,13 @@ def main() -> int:
 
     if args.check_missing:
         try:
-            status = review_log.list_judge_case_status(args.review_log, pack_id, case_ids, judge_id)
+            status = review_log.list_judge_case_status(
+                args.review_log,
+                pack_id,
+                case_ids,
+                judge_id,
+                judge_model=args.judge_model,
+            )
         except review_log.ReviewLogError as e:
             print("查缺失败：" + str(e))
             return 1
